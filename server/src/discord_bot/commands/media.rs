@@ -1,9 +1,10 @@
 //! Commands to search for movies (radarr) and shows (sonarr) and to add them for tracking and
-//! downloading. Searching shows the tmdb / tvdb id of each result, which is what adding takes, so
-//! that what gets added is exactly the result that was looked at.
+//! downloading. Each search result carries its TMDB / TVDB ID into the add buttons.
 
+use serenity::all::{CommandInteraction, Http};
 use serenity::builder::{
-    CreateCommand, CreateCommandOption, CreateEmbed, CreateEmbedFooter, EditInteractionResponse,
+    CreateActionRow, CreateButton, CreateCommand, CreateCommandOption, CreateEmbed,
+    CreateInteractionResponseFollowup, EditInteractionResponse,
 };
 use serenity::model::application::{CommandOptionType, ResolvedOption, ResolvedValue};
 use serenity::model::permissions::Permissions;
@@ -13,6 +14,10 @@ use crate::{AddOutcome, IBundleClient, MediaBundle, MediaLookup, Quality, Remove
 
 const MAX_RESULTS: usize = 5;
 const MAX_OVERVIEW_CHARS: usize = 300;
+const ADD_QUALITIES: [(Quality, &str); 2] = [
+    (Quality::Hd1080p, "Add 1080p"),
+    (Quality::UltraHd, "Add 4K"),
+];
 
 #[derive(Debug, Clone, Copy)]
 pub enum MediaKind {
@@ -87,7 +92,9 @@ pub async fn search<C: IBundleClient>(
     kind: MediaKind,
     options: &[ResolvedOption<'_>],
     media_bundle: &MediaBundle<C>,
-) -> Result<EditInteractionResponse, MediaCommandError> {
+    command: &CommandInteraction,
+    http: &Http,
+) -> Result<(), MediaCommandError> {
     let query = options
         .iter()
         .find_map(|option| match option {
@@ -106,44 +113,84 @@ pub async fn search<C: IBundleClient>(
     }
     .map_err(|why| MediaCommandError::RequestFailed(why.to_string()))?;
 
-    if results.is_empty() {
-        return Ok(EditInteractionResponse::new()
-            .content(format!("No {}s found for \"{query}\"", kind.noun())));
-    }
-
-    let embeds = results
+    let mut cards = results
         .iter()
         .take(MAX_RESULTS)
-        .map(|lookup| {
-            embed(kind, lookup)
-                .field(kind.id_option(), lookup.id.to_string(), true)
-                .field(
-                    "Status",
-                    if lookup.tracked {
-                        "Already tracked"
-                    } else {
-                        "Not tracked"
-                    },
-                    true,
-                )
-                .footer(CreateEmbedFooter::new(format!(
-                    "/add_{} {}:{}",
-                    kind.noun(),
-                    kind.id_option(),
-                    lookup.id
-                )))
+        .map(|lookup| search_card(kind, lookup));
+    let response = if let Some((embed, buttons)) = cards.next() {
+        EditInteractionResponse::new()
+            .content(format!(
+                "Top {} {} results for \"{query}\". Choose a quality below the title you want.",
+                results.len().min(MAX_RESULTS),
+                kind.noun(),
+            ))
+            .embed(embed)
+            .components(buttons)
+    } else {
+        EditInteractionResponse::new().content(format!("No {}s found for \"{query}\"", kind.noun()))
+    };
+    if let Err(why) = command.edit_response(http, response).await {
+        tracing::error!("Cannot send media search response: {why}");
+        return Ok(());
+    }
+
+    // Discord attaches buttons to messages, so send each remaining card as a follow-up.
+    for (embed, buttons) in cards {
+        let response = CreateInteractionResponseFollowup::new()
+            .embed(embed)
+            .components(buttons);
+        if let Err(why) = command.create_followup(http, response).await {
+            tracing::error!("Cannot send media search result: {why}");
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn search_card(kind: MediaKind, lookup: &MediaLookup) -> (CreateEmbed, Vec<CreateActionRow>) {
+    let embed = embed(kind, lookup)
+        .field(kind.id_option(), lookup.id.to_string(), true)
+        .field(
+            "Status",
+            if lookup.tracked {
+                "Already tracked"
+            } else {
+                "Not tracked"
+            },
+            true,
+        );
+    let buttons = ADD_QUALITIES
+        .into_iter()
+        .map(|(quality, label)| {
+            CreateButton::new(format!(
+                "media-add:{}:{}:{}",
+                kind.noun(),
+                lookup.id,
+                quality.profile_name()
+            ))
+            .label(label)
+            .disabled(lookup.tracked)
         })
         .collect();
+    (embed, vec![CreateActionRow::Buttons(buttons)])
+}
 
-    Ok(EditInteractionResponse::new()
-        .content(format!(
-            "Top {} {} results for \"{query}\". Add one with `/add_{}` and its `{}`.",
-            results.len().min(MAX_RESULTS),
-            kind.noun(),
-            kind.noun(),
-            kind.id_option(),
-        ))
-        .embeds(embeds))
+pub fn parse_add_button(custom_id: &str) -> Option<(MediaKind, u64, Quality)> {
+    let (kind, rest) = custom_id.strip_prefix("media-add:")?.split_once(':')?;
+    let kind = match kind {
+        "movie" => MediaKind::Movie,
+        "show" => MediaKind::Show,
+        _ => return None,
+    };
+    let (id, quality) = rest.split_once(':')?;
+    let id = id.parse::<std::num::NonZeroU64>().ok()?.get();
+    Some((kind, id, parse_quality(quality)?))
+}
+
+fn parse_quality(profile: &str) -> Option<Quality> {
+    ADD_QUALITIES
+        .into_iter()
+        .find_map(|(quality, _)| (quality.profile_name() == profile).then_some(quality))
 }
 
 pub async fn add<C: IBundleClient>(
@@ -159,16 +206,18 @@ pub async fn add<C: IBundleClient>(
             _ => None,
         })
         .ok_or(MediaCommandError::MissingOption("quality"))?;
-    let quality = match quality {
-        "HD-1080p" => Quality::Hd1080p,
-        "Ultra-HD" => Quality::UltraHd,
-        _ => {
-            return Err(MediaCommandError::RequestFailed(
-                "quality must be HD-1080p or Ultra-HD".to_string(),
-            ))
-        }
-    };
+    let quality = parse_quality(quality).ok_or_else(|| {
+        MediaCommandError::RequestFailed("quality must be HD-1080p or Ultra-HD".to_string())
+    })?;
+    add_by_id(kind, id, quality, media_bundle).await
+}
 
+pub async fn add_by_id<C: IBundleClient>(
+    kind: MediaKind,
+    id: u64,
+    quality: Quality,
+    media_bundle: &MediaBundle<C>,
+) -> Result<EditInteractionResponse, MediaCommandError> {
     let outcome = match kind {
         MediaKind::Movie => media_bundle.add_movie(id, quality).await,
         MediaKind::Show => media_bundle.add_show(id, quality).await,
@@ -336,4 +385,52 @@ pub fn register() -> Vec<CreateCommand> {
             ]
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_cards_bind_both_quality_buttons_to_the_result() {
+        for (kind, id, id_field, tracked) in [
+            (MediaKind::Movie, 604, "tmdb_id", false),
+            (MediaKind::Show, 81189, "tvdb_id", true),
+        ] {
+            let (embed, buttons) = search_card(
+                kind,
+                &MediaLookup {
+                    id,
+                    title: "Example title".into(),
+                    year: 2008,
+                    overview: None,
+                    poster_url: None,
+                    tracked,
+                },
+            );
+            let card = serde_json::to_value(
+                EditInteractionResponse::new()
+                    .embed(embed)
+                    .components(buttons),
+            )
+            .unwrap();
+            assert_eq!(card["embeds"][0]["fields"][0]["name"], id_field);
+            assert_eq!(card["embeds"][0]["fields"][0]["value"], id.to_string());
+            let buttons = card["components"][0]["components"].as_array().unwrap();
+            assert_eq!(buttons.len(), 2);
+            for (button, (label, quality)) in buttons.iter().zip([
+                ("Add 1080p", Quality::Hd1080p),
+                ("Add 4K", Quality::UltraHd),
+            ]) {
+                assert_eq!(button["label"], label);
+                assert_eq!(button["disabled"], tracked);
+                let (clicked_kind, clicked_id, clicked_quality) =
+                    parse_add_button(button["custom_id"].as_str().unwrap()).unwrap();
+                assert_eq!(clicked_kind.id_option(), id_field);
+                assert_eq!((clicked_id, clicked_quality), (id, quality));
+            }
+        }
+        assert!(parse_add_button("media-add:show:0:Ultra-HD").is_none());
+        assert!(parse_add_button("media-add:movie:604:unknown").is_none());
+    }
 }

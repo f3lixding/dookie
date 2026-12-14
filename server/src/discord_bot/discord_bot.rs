@@ -19,9 +19,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use serenity::{
     all::{
-        ChannelId, ChannelType, CreateChannel, CreateInteractionResponse,
-        CreateInteractionResponseMessage, EditInteractionResponse, GuildId, Http, Interaction,
-        PermissionOverwrite, PermissionOverwriteType, Permissions, RoleId,
+        ChannelId, ChannelType, ComponentInteraction, ComponentInteractionDataKind, CreateChannel,
+        CreateInteractionResponse, CreateInteractionResponseMessage, EditInteractionResponse,
+        GuildId, Http, Interaction, PermissionOverwrite, PermissionOverwriteType, Permissions,
+        RoleId,
     },
     model::{channel::Message, gateway::Ready},
     prelude::*,
@@ -233,6 +234,41 @@ impl<C: IBundleClient> DiscordHandler<C> {
                     config.recommendation_schedule,
                 )
                 .await;
+        }
+    }
+
+    async fn media_add_clicked(&self, http: &Http, component: ComponentInteraction) {
+        if component.guild_id != Some(self.guild_config.guild_id)
+            || !matches!(component.data.kind, ComponentInteractionDataKind::Button)
+        {
+            return;
+        }
+        let Some((kind, id, quality)) = media::parse_add_button(&component.data.custom_id) else {
+            return;
+        };
+
+        // Defer a separate reply so clicking does not replace the search card.
+        let defer = CreateInteractionResponse::Defer(
+            CreateInteractionResponseMessage::new().ephemeral(true),
+        );
+        if let Err(why) = component.create_response(http, defer).await {
+            tracing::error!("Cannot acknowledge media add button: {why}");
+            return;
+        }
+
+        let response = media::add_by_id(kind, id, quality, &self.media_bundle)
+            .await
+            .unwrap_or_else(|why| {
+                tracing::error!("Media add button failed for {kind:?} {id}: {why}");
+                EditInteractionResponse::new().content(
+                    format!("Add failed: {why}")
+                        .chars()
+                        .take(1900)
+                        .collect::<String>(),
+                )
+            });
+        if let Err(why) = component.edit_response(http, response).await {
+            tracing::error!("Cannot respond to media add button: {why}");
         }
     }
 }
@@ -506,8 +542,13 @@ where
     }
 
     async fn interaction_create(&self, ctx: Context, interaction: Interaction) {
-        let Interaction::Command(command) = interaction else {
-            return;
+        let command = match interaction {
+            Interaction::Command(command) => command,
+            Interaction::Component(component) => {
+                self.media_add_clicked(&ctx.http, component).await;
+                return;
+            }
+            _ => return,
         };
 
         if command.data.name == "recommendations" {
@@ -586,9 +627,17 @@ where
                     .await
                     .map(|content| EditInteractionResponse::new().content(content))
                     .map_err(CommandError::from),
-                "search_movie" => media::search(MediaKind::Movie, &options, media_bundle)
-                    .await
-                    .map_err(CommandError::from),
+                "search_movie" | "search_show" => {
+                    let kind = if command.data.name == "search_movie" {
+                        MediaKind::Movie
+                    } else {
+                        MediaKind::Show
+                    };
+                    match media::search(kind, &options, media_bundle, &command, &ctx.http).await {
+                        Ok(()) => return,
+                        Err(why) => Err(CommandError::from(why)),
+                    }
+                }
                 "add_movie" => media::add(MediaKind::Movie, &options, media_bundle)
                     .await
                     .map_err(CommandError::from),
@@ -598,9 +647,6 @@ where
                         .map_err(CommandError::from)
                 }
                 "remove_movie" => media::remove(MediaKind::Movie, &options, media_bundle)
-                    .await
-                    .map_err(CommandError::from),
-                "search_show" => media::search(MediaKind::Show, &options, media_bundle)
                     .await
                     .map_err(CommandError::from),
                 "add_show" => media::add(MediaKind::Show, &options, media_bundle)
