@@ -83,23 +83,43 @@ async fn read_response(mut response: reqwest::Response, limit: usize) -> UpdateR
     Ok(bytes)
 }
 
-/// Checks only this repository's published stable releases. A missing release is normal.
-pub async fn check_for_update(
-    install_dir: &Path,
-    current: &Version,
-) -> UpdateResult<Option<PreparedUpdate>> {
-    let client = reqwest::Client::builder()
+fn release_client() -> reqwest::Result<reqwest::Client> {
+    reqwest::Client::builder()
         .user_agent(concat!("dookie/", env!("CARGO_PKG_VERSION")))
         .https_only(true)
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(120))
-        .build()?;
+        .build()
+}
+
+async fn newer_release(
+    client: &reqwest::Client,
+    current: &Version,
+) -> UpdateResult<Option<(Release, Version)>> {
     let response = client.get(RELEASE_API).send().await?;
     if response.status() == reqwest::StatusCode::NOT_FOUND {
         return Ok(None);
     }
     let release: Release = serde_json::from_slice(&read_response(response, 1024 * 1024).await?)?;
-    let Some(version) = release.newer_version(current)? else {
+    Ok(release
+        .newer_version(current)?
+        .map(|version| (release, version)))
+}
+
+/// Checks release metadata only, independent of the automatic updater.
+pub(crate) async fn available_version(current: &Version) -> UpdateResult<Option<Version>> {
+    Ok(newer_release(&release_client()?, current)
+        .await?
+        .map(|(_, version)| version))
+}
+
+/// Checks only this repository's published stable releases. A missing release is normal.
+pub async fn check_for_update(
+    install_dir: &Path,
+    current: &Version,
+) -> UpdateResult<Option<PreparedUpdate>> {
+    let client = release_client()?;
+    let Some((release, version)) = newer_release(&client, current).await? else {
         return Ok(None);
     };
     let archive_name = format!("dookie-v{version}-x86_64-apple-darwin.tar.gz");
@@ -408,6 +428,27 @@ mod tests {
 
     const SERVER: &[u8] = b"\xcf\xfa\xed\xfe\x07\x00\x00\x01new server";
     const CLIENT: &[u8] = b"\xcf\xfa\xed\xfe\x07\x00\x00\x01new client";
+
+    #[test]
+    fn only_newer_stable_releases_report_an_update() {
+        let current = Version::new(1, 9, 0);
+        for (tag, draft, prerelease, available) in [
+            ("v1.10.0", false, false, Some(Version::new(1, 10, 0))),
+            ("v1.10.0", true, false, None),
+            ("v1.10.0", false, true, None),
+            ("v1.10.0-rc.1", false, false, None),
+            ("v1.9.0", false, false, None),
+            ("v1.8.0", false, false, None),
+        ] {
+            let release = Release {
+                tag_name: tag.into(),
+                draft,
+                prerelease,
+                assets: vec![],
+            };
+            assert_eq!(release.newer_version(&current).unwrap(), available, "{tag}");
+        }
+    }
 
     fn archive(entries: &[(&str, tar::EntryType, &[u8])]) -> (Vec<u8>, String) {
         let mut archive = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::default()));

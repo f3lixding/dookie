@@ -1,3 +1,5 @@
+use crate::update;
+use semver::Version;
 use serenity::all::{
     CommandOptionType, CreateAttachment, CreateCommand, CreateCommandOption,
     EditInteractionResponse, Permissions, ResolvedOption, ResolvedValue,
@@ -12,6 +14,7 @@ pub fn is_admin_command(name: &str) -> bool {
             | "disk_space"
             | "restart_container"
             | "restart_services"
+            | "scan_updates"
             | "torrent_list"
             | "torrent_delete"
             | "grant_access"
@@ -36,6 +39,7 @@ pub fn register() -> Vec<CreateCommand> {
             ),
         CreateCommand::new("restart_services")
             .description("Shut down and reopen Plex, Sonarr, Radarr, and Prowlarr on macOS"),
+        CreateCommand::new("scan_updates").description("Check for a newer stable Dookie release"),
     ]
     .into_iter()
     .map(|command| {
@@ -138,6 +142,16 @@ pub async fn run(
                 });
             }
             Ok(EditInteractionResponse::new().content(results.join("\n")))
+        }
+        "scan_updates" => {
+            let current = Version::parse(env!("CARGO_PKG_VERSION"))
+                .expect("Cargo package version is valid");
+            let content = match update::available_version(&current).await {
+                Ok(Some(version)) => format!("Dookie {version} is available (running {current})."),
+                Ok(None) => format!("No newer stable Dookie release found (running {current})."),
+                Err(error) => return Err(format!("Could not check GitHub for updates: {error}")),
+            };
+            Ok(EditInteractionResponse::new().content(content))
         }
         _ => Err("Unknown system command".into()),
     }

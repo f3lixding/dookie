@@ -64,7 +64,8 @@ mod tests {
         );
         assert!(member.contains("/help"));
         assert!(!member.contains("/restart_services"));
-        for name in ["grant_access", "remove_movie", "remove_show"] {
+        assert!(admin.contains("`/scan_updates`"));
+        for name in ["grant_access", "remove_movie", "remove_show", "scan_updates"] {
             assert!(system::is_admin_command(name), "{name} must be admin-only");
             assert!(!member.contains(&format!("/{name}")));
         }
