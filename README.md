@@ -45,6 +45,8 @@ installs it as `dookiec`.
 - `/torrent_list` lists active qBittorrent items with progress and transfer speeds. `/torrent_delete hash:<hash>` removes an item and always deletes its files from disk; both commands require Discord Administrator permission.
 - `/restart_services` shuts down and reopens the native macOS Plex Media Server, Sonarr, Radarr, and Prowlarr apps. It sends SIGTERM, waits up to 30 seconds for each app to exit, then runs `open /Applications/<app>.app`. If an app is already stopped it is opened; if shutdown fails it is not opened again. Each app's outcome is reported separately, and failures do not prevent the remaining apps from being attempted. Reopening confirms launch, not API readiness.
 - `/help` lists the registered commands and their arguments, including the media search/add and access commands. Admin-only commands are shown only to administrators.
+- `/search_existing_movie tmdb_id:<ID>` queues a release search for a movie already in Radarr.
+- `/search_existing_show tvdb_id:<ID>` queues a release search for a series already in Sonarr. Both commands accept the same IDs as `/add_movie` and `/add_show`, use the existing library settings, and can trigger downloads. A queued search does not guarantee a download.
 - `/remove_movie tmdb_id:<ID>` removes a movie from Radarr and deletes its DAS copy plus its local symlink (or local, not-yet-moved copy).
 - `/remove_show tvdb_id:<ID>` removes the entire series from Sonarr and performs the same filesystem cleanup.
 

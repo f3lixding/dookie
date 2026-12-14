@@ -46,12 +46,14 @@ pub(in crate::media_bundle) enum RadarrInput {
     Lookup(String),
     /// Adds (and monitors) the movie with the given tmdb id and starts searching for it.
     Add(u64, Quality),
+    SearchExisting(u64),
     Remove(u64),
 }
 
 pub(in crate::media_bundle) enum RadarrOutput {
     Movies(Vec<Movie>),
     Added(AddOutcome),
+    SearchQueued(Movie),
     Removed(Movie),
     NotTracked(Movie),
 }
@@ -70,6 +72,16 @@ where
 {
     pub fn new(client: C) -> Self {
         Self { client }
+    }
+
+    async fn lookup_by_id(&self, tmdb_id: u64) -> Result<Movie, Box<dyn Error + Send + Sync>> {
+        // Unlike /movie/lookup/tmdb, this marks movies that are already in the library.
+        let url = format!("/api/v3/movie/lookup?term=tmdb:{tmdb_id}");
+        arr_util::get_json::<C, Vec<Movie>>(&self.client, &url)
+            .await?
+            .into_iter()
+            .find(|movie| movie.tmdb_id == tmdb_id)
+            .ok_or_else(|| format!("No movie found with tmdb id {tmdb_id}").into())
     }
 }
 
@@ -94,13 +106,7 @@ where
                 ))
             }
             RadarrInput::Add(tmdb_id, quality) => {
-                // Unlike /movie/lookup/tmdb, this marks movies that are already in the library
-                let url = format!("/api/v3/movie/lookup?term=tmdb:{tmdb_id}");
-                let found: Vec<Movie> = arr_util::get_json(&self.client, &url).await?;
-                let mut movie = found
-                    .into_iter()
-                    .find(|movie| movie.tmdb_id == tmdb_id)
-                    .ok_or_else(|| format!("No movie found with tmdb id {tmdb_id}"))?;
+                let mut movie = self.lookup_by_id(tmdb_id).await?;
                 if movie.id != 0 {
                     return Ok(RadarrOutput::Added(AddOutcome::AlreadyTracked(
                         movie.into(),
@@ -123,13 +129,21 @@ where
 
                 Ok(RadarrOutput::Added(AddOutcome::Added(added.into())))
             }
+            RadarrInput::SearchExisting(tmdb_id) => {
+                let movie = self.lookup_by_id(tmdb_id).await?;
+                if movie.id == 0 {
+                    return Err(format!("{} is not tracked by Radarr", movie.title).into());
+                }
+                let _: Value = arr_util::post_json(
+                    &self.client,
+                    "/api/v3/command",
+                    &json!({ "name": "MoviesSearch", "movieIds": [movie.id] }),
+                )
+                .await?;
+                Ok(RadarrOutput::SearchQueued(movie))
+            }
             RadarrInput::Remove(tmdb_id) => {
-                let url = format!("/api/v3/movie/lookup?term=tmdb:{tmdb_id}");
-                let lookup = arr_util::get_json::<C, Vec<Movie>>(&self.client, &url)
-                    .await?
-                    .into_iter()
-                    .find(|movie| movie.tmdb_id == tmdb_id)
-                    .ok_or_else(|| format!("No movie found with tmdb id {tmdb_id}"))?;
+                let lookup = self.lookup_by_id(tmdb_id).await?;
                 if lookup.id == 0 {
                     return Ok(RadarrOutput::NotTracked(lookup));
                 }

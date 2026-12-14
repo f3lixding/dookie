@@ -54,6 +54,8 @@ mod tests {
         let member = help(false);
         let admin = help(true);
         assert!(member.contains("/search_movie query:<value>"));
+        assert!(member.contains("/search_existing_movie tmdb_id:<value>"));
+        assert!(member.contains("/search_existing_show tvdb_id:<value>"));
         assert!(member.contains("/recommendations"));
         assert!(
             admin.encode_utf16().count() <= 2000,

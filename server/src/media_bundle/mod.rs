@@ -280,6 +280,34 @@ where
         }
     }
 
+    pub async fn search_existing_movie(
+        &self,
+        tmdb_id: u64,
+    ) -> Result<MediaLookup, Box<dyn Error + Send + Sync>> {
+        match self
+            .radarr_client
+            .make_call(RadarrInput::SearchExisting(tmdb_id))
+            .await?
+        {
+            RadarrOutput::SearchQueued(movie) => Ok(movie.into()),
+            _ => Err("Unexpected output".into()),
+        }
+    }
+
+    pub async fn search_existing_show(
+        &self,
+        tvdb_id: u64,
+    ) -> Result<MediaLookup, Box<dyn Error + Send + Sync>> {
+        match self
+            .sonarr_client
+            .make_call(SonarrInput::SearchExisting(tvdb_id))
+            .await?
+        {
+            SonarrOutput::SearchQueued(series) => Ok(series.into()),
+            _ => Err("Unexpected output".into()),
+        }
+    }
+
     pub async fn remove_movie(
         &self,
         tmdb_id: u64,
@@ -728,6 +756,54 @@ mod arr_tests {
         assert!(
             matches!(outcome, AddOutcome::AlreadyTracked(show) if show.id == 81189 && show.tracked)
         );
+        assert!(client.posted.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn searches_existing_media_using_arr_ids() {
+        let (bundle, client) = bundle_with(HashMap::from([
+            (
+                "/api/v3/movie/lookup?term=tmdb:604".into(),
+                json!([
+                    { "title": "The Matrix", "tmdbId": 603, "id": 41 },
+                    { "title": "The Matrix Reloaded", "tmdbId": 604, "id": 42 },
+                ]),
+            ),
+            (
+                "/api/v3/series/lookup?term=tvdb:81189".into(),
+                json!([{ "title": "Breaking Bad", "tvdbId": 81189, "id": 7 }]),
+            ),
+        ]));
+
+        assert_eq!(bundle.search_existing_movie(604).await.unwrap().id, 604);
+        assert_eq!(bundle.search_existing_show(81189).await.unwrap().id, 81189);
+        assert_eq!(
+            *client.posted.lock().unwrap(),
+            [
+                (
+                    "/api/v3/command".into(),
+                    json!({"name": "MoviesSearch", "movieIds": [42]}),
+                ),
+                (
+                    "/api/v3/command".into(),
+                    json!({"name": "SeriesSearch", "seriesId": 7}),
+                ),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn does_not_queue_searches_for_media_outside_the_library() {
+        let (bundle, client) = bundle_with(HashMap::from([
+            (
+                "/api/v3/movie/lookup?term=tmdb:604".into(),
+                json!([{ "title": "The Matrix Reloaded", "tmdbId": 604 }]),
+            ),
+            ("/api/v3/series/lookup?term=tvdb:81189".into(), json!([])),
+        ]));
+
+        assert!(bundle.search_existing_movie(604).await.is_err());
+        assert!(bundle.search_existing_show(81189).await.is_err());
         assert!(client.posted.lock().unwrap().is_empty());
     }
 

@@ -42,6 +42,18 @@ impl MediaKind {
         }
     }
 
+    fn read_id(self, options: &[ResolvedOption<'_>]) -> Result<u64, MediaCommandError> {
+        options
+            .iter()
+            .find_map(|option| match option.value {
+                ResolvedValue::Integer(id) if option.name == self.id_option() && id > 0 => {
+                    Some(id as u64)
+                }
+                _ => None,
+            })
+            .ok_or(MediaCommandError::MissingOption(self.id_option()))
+    }
+
     fn page_url(self, id: u64) -> String {
         match self {
             MediaKind::Movie => format!("https://www.themoviedb.org/movie/{id}"),
@@ -139,13 +151,7 @@ pub async fn add<C: IBundleClient>(
     options: &[ResolvedOption<'_>],
     media_bundle: &MediaBundle<C>,
 ) -> Result<EditInteractionResponse, MediaCommandError> {
-    let id = options
-        .iter()
-        .find_map(|option| match option.value {
-            ResolvedValue::Integer(id) if option.name == kind.id_option() => u64::try_from(id).ok(),
-            _ => None,
-        })
-        .ok_or(MediaCommandError::MissingOption(kind.id_option()))?;
+    let id = kind.read_id(options)?;
     let quality = options
         .iter()
         .find_map(|option| match option.value {
@@ -193,18 +199,31 @@ pub async fn add<C: IBundleClient>(
         .embed(embed(kind, lookup)))
 }
 
+pub async fn search_existing<C: IBundleClient>(
+    kind: MediaKind,
+    options: &[ResolvedOption<'_>],
+    media_bundle: &MediaBundle<C>,
+) -> Result<EditInteractionResponse, MediaCommandError> {
+    let id = kind.read_id(options)?;
+    let lookup = match kind {
+        MediaKind::Movie => media_bundle.search_existing_movie(id).await,
+        MediaKind::Show => media_bundle.search_existing_show(id).await,
+    }
+    .map_err(|why| MediaCommandError::RequestFailed(why.to_string()))?;
+
+    Ok(EditInteractionResponse::new().content(format!(
+        "Queued a release search for **{}** in {}.",
+        display_title(&lookup),
+        kind.app()
+    )))
+}
+
 pub async fn remove<C: IBundleClient>(
     kind: MediaKind,
     options: &[ResolvedOption<'_>],
     media_bundle: &MediaBundle<C>,
 ) -> Result<EditInteractionResponse, MediaCommandError> {
-    let id = options
-        .iter()
-        .find_map(|option| match option.value {
-            ResolvedValue::Integer(id) if option.name == kind.id_option() => u64::try_from(id).ok(),
-            _ => None,
-        })
-        .ok_or(MediaCommandError::MissingOption(kind.id_option()))?;
+    let id = kind.read_id(options)?;
 
     let outcome = match kind {
         MediaKind::Movie => media_bundle.remove_movie(id).await,
@@ -262,6 +281,16 @@ pub fn register() -> Vec<CreateCommand> {
         .into_iter()
         .flat_map(|kind| {
             let noun = kind.noun();
+            let id_option = CreateCommandOption::new(
+                CommandOptionType::Integer,
+                kind.id_option(),
+                format!(
+                    "The {} of the {noun}, as shown by /search_{noun}",
+                    kind.id_option()
+                ),
+            )
+            .min_int_value(1)
+            .required(true);
             [
                 CreateCommand::new(format!("search_{noun}"))
                     .description(format!(
@@ -279,18 +308,7 @@ pub fn register() -> Vec<CreateCommand> {
                     .description(format!(
                         "Track and download a {noun} using the id from /search_{noun}"
                     ))
-                    .add_option(
-                        CreateCommandOption::new(
-                            CommandOptionType::Integer,
-                            kind.id_option(),
-                            format!(
-                                "The {} of the {noun}, as shown by /search_{noun}",
-                                kind.id_option()
-                            ),
-                        )
-                        .min_int_value(1)
-                        .required(true),
-                    )
+                    .add_option(id_option.clone())
                     .add_option(
                         CreateCommandOption::new(
                             CommandOptionType::String,
@@ -301,6 +319,12 @@ pub fn register() -> Vec<CreateCommand> {
                         .add_string_choice("Ultra-HD", "Ultra-HD")
                         .required(true),
                     ),
+                CreateCommand::new(format!("search_existing_{noun}"))
+                    .description(format!(
+                        "Search {} for releases of a tracked {noun}",
+                        kind.app()
+                    ))
+                    .add_option(id_option.clone()),
                 CreateCommand::new(format!("remove_{noun}"))
                     .default_member_permissions(Permissions::ADMINISTRATOR)
                     .dm_permission(false)
@@ -308,18 +332,7 @@ pub fn register() -> Vec<CreateCommand> {
                         "Remove a {noun} from {} and clean up its files",
                         kind.app()
                     ))
-                    .add_option(
-                        CreateCommandOption::new(
-                            CommandOptionType::Integer,
-                            kind.id_option(),
-                            format!(
-                                "The {} of the {noun}, as shown by /search_{noun}",
-                                kind.id_option()
-                            ),
-                        )
-                        .min_int_value(1)
-                        .required(true),
-                    ),
+                    .add_option(id_option),
             ]
         })
         .collect()

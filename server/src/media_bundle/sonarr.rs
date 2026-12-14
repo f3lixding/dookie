@@ -46,12 +46,14 @@ pub(in crate::media_bundle) enum SonarrInput {
     Lookup(String),
     /// Adds (and monitors) the series with the given tvdb id and starts searching for it.
     Add(u64, Quality),
+    SearchExisting(u64),
     Remove(u64),
 }
 
 pub(in crate::media_bundle) enum SonarrOutput {
     Series(Vec<Series>),
     Added(AddOutcome),
+    SearchQueued(Series),
     Removed(Series),
     NotTracked(Series),
 }
@@ -70,6 +72,15 @@ where
 {
     pub fn new(client: C) -> Self {
         Self { client }
+    }
+
+    async fn lookup_by_id(&self, tvdb_id: u64) -> Result<Series, Box<dyn Error + Send + Sync>> {
+        let url = format!("/api/v3/series/lookup?term=tvdb:{tvdb_id}");
+        arr_util::get_json::<C, Vec<Series>>(&self.client, &url)
+            .await?
+            .into_iter()
+            .find(|series| series.tvdb_id == tvdb_id)
+            .ok_or_else(|| format!("No show found with tvdb id {tvdb_id}").into())
     }
 }
 
@@ -94,12 +105,7 @@ where
                 ))
             }
             SonarrInput::Add(tvdb_id, quality) => {
-                let url = format!("/api/v3/series/lookup?term=tvdb:{tvdb_id}");
-                let found: Vec<Series> = arr_util::get_json(&self.client, &url).await?;
-                let mut series = found
-                    .into_iter()
-                    .find(|series| series.tvdb_id == tvdb_id)
-                    .ok_or_else(|| format!("No show found with tvdb id {tvdb_id}"))?;
+                let mut series = self.lookup_by_id(tvdb_id).await?;
                 if series.id != 0 {
                     return Ok(SonarrOutput::Added(AddOutcome::AlreadyTracked(
                         series.into(),
@@ -125,13 +131,21 @@ where
 
                 Ok(SonarrOutput::Added(AddOutcome::Added(added.into())))
             }
+            SonarrInput::SearchExisting(tvdb_id) => {
+                let series = self.lookup_by_id(tvdb_id).await?;
+                if series.id == 0 {
+                    return Err(format!("{} is not tracked by Sonarr", series.title).into());
+                }
+                let _: Value = arr_util::post_json(
+                    &self.client,
+                    "/api/v3/command",
+                    &json!({ "name": "SeriesSearch", "seriesId": series.id }),
+                )
+                .await?;
+                Ok(SonarrOutput::SearchQueued(series))
+            }
             SonarrInput::Remove(tvdb_id) => {
-                let url = format!("/api/v3/series/lookup?term=tvdb:{tvdb_id}");
-                let lookup = arr_util::get_json::<C, Vec<Series>>(&self.client, &url)
-                    .await?
-                    .into_iter()
-                    .find(|series| series.tvdb_id == tvdb_id)
-                    .ok_or_else(|| format!("No show found with tvdb id {tvdb_id}"))?;
+                let lookup = self.lookup_by_id(tvdb_id).await?;
                 if lookup.id == 0 {
                     return Ok(SonarrOutput::NotTracked(lookup));
                 }

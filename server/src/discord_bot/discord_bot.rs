@@ -591,6 +591,11 @@ where
                 "add_movie" => media::add(MediaKind::Movie, &options, media_bundle)
                     .await
                     .map_err(CommandError::from),
+                "search_existing_movie" => {
+                    media::search_existing(MediaKind::Movie, &options, media_bundle)
+                        .await
+                        .map_err(CommandError::from)
+                }
                 "remove_movie" => media::remove(MediaKind::Movie, &options, media_bundle)
                     .await
                     .map_err(CommandError::from),
@@ -600,6 +605,11 @@ where
                 "add_show" => media::add(MediaKind::Show, &options, media_bundle)
                     .await
                     .map_err(CommandError::from),
+                "search_existing_show" => {
+                    media::search_existing(MediaKind::Show, &options, media_bundle)
+                        .await
+                        .map_err(CommandError::from)
+                }
                 "remove_show" => media::remove(MediaKind::Show, &options, media_bundle)
                     .await
                     .map_err(CommandError::from),
