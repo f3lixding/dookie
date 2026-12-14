@@ -134,8 +134,9 @@ installing the source changes alone.
 
 GitHub Actions builds and tests both `dookie_server` and `dookie_cli_client` on
 `macos-15-intel` for pull requests, pushes to `master`, and version tags. The
-workflow pins Rust 1.90.0, uses `Cargo.lock`, and installs `protoc` through
-Homebrew. It does not use the Linux-only Nix flake.
+workflow pins Rust 1.90.0, uses `Cargo.lock`, and verifies the SHA-256 checksum
+of the official prebuilt macOS `protoc` 36.2 archive before extracting the compiler.
+It does not use the Linux-only Nix flake.
 
 The current deployment target is **macOS 15.0 on Intel (`x86_64`)**. Older macOS
 versions are not validated. Builds check the architecture and reject dependencies

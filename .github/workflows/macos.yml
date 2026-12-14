@@ -23,7 +23,6 @@ jobs:
       RUSTUP_TOOLCHAIN: 1.90.0
       # Older macOS versions have not been validated yet.
       MACOSX_DEPLOYMENT_TARGET: '15.0'
-      HOMEBREW_NO_AUTO_UPDATE: '1'
     defaults:
       run:
         shell: bash
@@ -32,12 +31,23 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install build tools
+      - name: Install Rust
         run: |
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target x86_64-apple-darwin
-          brew install protobuf
           rustc --version
-          protoc --version
+
+      - name: Install protoc
+        working-directory: ${{ runner.temp }}
+        env:
+          PROTOC_VERSION: '36.2'
+          PROTOC_SHA256: 83d0dc80672f53486f54299bca6177159f9cad1fd54d4d3143eeea53c4423e1b
+        run: |
+          curl -fsSL --retry 3 -o protoc.zip \
+            "https://github.com/protocolbuffers/protobuf/releases/download/v${PROTOC_VERSION}/protoc-${PROTOC_VERSION}-osx-universal_binary.zip"
+          echo "$PROTOC_SHA256  protoc.zip" | shasum -a 256 -c -
+          unzip -q protoc.zip bin/protoc -d protoc
+          ./protoc/bin/protoc --version
+          echo "PROTOC=$PWD/protoc/bin/protoc" >> "$GITHUB_ENV"
 
       - name: Validate release version
         if: github.ref_type == 'tag'
@@ -63,7 +73,7 @@ jobs:
             path="target/x86_64-apple-darwin/release/$binary"
             test "$(lipo -archs "$path")" = x86_64
             otool -L "$path"
-            # Downloads must not depend on Homebrew libraries on the build machine.
+            # Both binaries must link only to system libraries.
             otool -L "$path" | awk 'NR > 1 && $1 !~ /^\/usr\/lib\// && $1 !~ /^\/System\/Library\// { bad = 1 } END { exit bad }'
           done
           target/x86_64-apple-darwin/release/dookie_server --help
