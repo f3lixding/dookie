@@ -237,38 +237,68 @@ impl<C: IBundleClient> DiscordHandler<C> {
         }
     }
 
-    async fn media_add_clicked(&self, http: &Http, component: ComponentInteraction) {
+    async fn media_button_clicked(&self, http: &Http, component: ComponentInteraction) {
         if component.guild_id != Some(self.guild_config.guild_id)
             || !matches!(component.data.kind, ComponentInteractionDataKind::Button)
         {
             return;
         }
-        let Some((kind, id, quality)) = media::parse_add_button(&component.data.custom_id) else {
-            return;
-        };
+        let custom_id = &component.data.custom_id;
+        let (kind, id, quality) =
+            if let Some((kind, id, quality)) = media::parse_add_button(custom_id) {
+                (kind, id, Some(quality))
+            } else if let Some((kind, id)) = media::parse_delete_button(custom_id) {
+                if !component
+                    .member
+                    .as_ref()
+                    .and_then(|member| member.permissions)
+                    .is_some_and(|permissions| permissions.administrator())
+                {
+                    let response = CreateInteractionResponse::Message(
+                        CreateInteractionResponseMessage::new()
+                            .content("Deleting media requires Administrator permission.")
+                            .ephemeral(true),
+                    );
+                    if let Err(why) = component.create_response(http, response).await {
+                        tracing::error!("Cannot respond to media delete button: {why}");
+                    }
+                    return;
+                }
+                (kind, id, None)
+            } else {
+                return;
+            };
 
         // Defer a separate reply so clicking does not replace the search card.
         let defer = CreateInteractionResponse::Defer(
             CreateInteractionResponseMessage::new().ephemeral(true),
         );
         if let Err(why) = component.create_response(http, defer).await {
-            tracing::error!("Cannot acknowledge media add button: {why}");
+            tracing::error!("Cannot acknowledge media button: {why}");
             return;
         }
 
-        let response = media::add_by_id(kind, id, quality, &self.media_bundle)
-            .await
-            .unwrap_or_else(|why| {
-                tracing::error!("Media add button failed for {kind:?} {id}: {why}");
-                EditInteractionResponse::new().content(
-                    format!("Add failed: {why}")
-                        .chars()
-                        .take(1900)
-                        .collect::<String>(),
-                )
-            });
+        let (action, result) = match quality {
+            Some(quality) => (
+                "Add",
+                media::add_by_id(kind, id, quality, &self.media_bundle).await,
+            ),
+            None => (
+                "Delete",
+                media::delete_by_id(kind, id, &self.media_bundle).await,
+            ),
+        };
+        let response = result.unwrap_or_else(|why| {
+            tracing::error!("{action} button failed for {kind:?} {id}: {why}");
+            EditInteractionResponse::new().content(
+                format!("{action} failed: {why}")
+                    .chars()
+                    .take(950)
+                    .collect::<String>(),
+            )
+        });
         if let Err(why) = component.edit_response(http, response).await {
-            tracing::error!("Cannot respond to media add button: {why}");
+            tracing::error!("Cannot respond to media button: {why}");
         }
     }
 }
@@ -545,7 +575,7 @@ where
         let command = match interaction {
             Interaction::Command(command) => command,
             Interaction::Component(component) => {
-                self.media_add_clicked(&ctx.http, component).await;
+                self.media_button_clicked(&ctx.http, component).await;
                 return;
             }
             _ => return,
@@ -627,13 +657,16 @@ where
                     .await
                     .map(|content| EditInteractionResponse::new().content(content))
                     .map_err(CommandError::from),
-                "search_movie" | "search_show" => {
-                    let kind = if command.data.name == "search_movie" {
+                "search_movie" | "search_show" | "remove_movie" | "remove_show" => {
+                    let kind = if command.data.name.ends_with("_movie") {
                         MediaKind::Movie
                     } else {
                         MediaKind::Show
                     };
-                    match media::search(kind, &options, media_bundle, &command, &ctx.http).await {
+                    let deleting = command.data.name.starts_with("remove_");
+                    match media::search(kind, &options, media_bundle, &command, &ctx.http, deleting)
+                        .await
+                    {
                         Ok(()) => return,
                         Err(why) => Err(CommandError::from(why)),
                     }
@@ -646,9 +679,6 @@ where
                         .await
                         .map_err(CommandError::from)
                 }
-                "remove_movie" => media::remove(MediaKind::Movie, &options, media_bundle)
-                    .await
-                    .map_err(CommandError::from),
                 "add_show" => media::add(MediaKind::Show, &options, media_bundle)
                     .await
                     .map_err(CommandError::from),
@@ -657,9 +687,6 @@ where
                         .await
                         .map_err(CommandError::from)
                 }
-                "remove_show" => media::remove(MediaKind::Show, &options, media_bundle)
-                    .await
-                    .map_err(CommandError::from),
                 name => {
                     Ok(EditInteractionResponse::new().content(format!("Unknown command {name}")))
                 }

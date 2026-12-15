@@ -65,6 +65,8 @@ mod tests {
         assert!(member.contains("/help"));
         assert!(!member.contains("/restart_services"));
         assert!(admin.contains("`/scan_updates`"));
+        assert!(admin.contains("`/remove_movie query:<value>`"));
+        assert!(admin.contains("`/remove_show query:<value>`"));
         for name in ["grant_access", "remove_movie", "remove_show", "scan_updates"] {
             assert!(system::is_admin_command(name), "{name} must be admin-only");
             assert!(!member.contains(&format!("/{name}")));
@@ -76,6 +78,14 @@ mod tests {
             let command = serde_json::to_value(command).unwrap();
             let name = command["name"].as_str().unwrap();
             assert!(admin.contains(&format!("/{name}")));
+            assert!(!matches!(name, "delete_movie" | "delete_show"));
+            if matches!(name, "remove_movie" | "remove_show") {
+                let options = command["options"].as_array().unwrap();
+                assert_eq!(options.len(), 1);
+                assert_eq!(options[0]["name"], "query");
+                assert_eq!(options[0]["type"], 3); // Discord's string option type
+                assert_eq!(options[0]["required"], true);
+            }
             if system::is_admin_command(name) {
                 assert_eq!(command["default_member_permissions"], "8");
                 assert_eq!(command["dm_permission"], false);

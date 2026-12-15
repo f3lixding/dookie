@@ -312,62 +312,165 @@ where
         &self,
         tmdb_id: u64,
     ) -> Result<RemoveOutcome, Box<dyn Error + Send + Sync>> {
-        match self
-            .radarr_client
-            .make_call(RadarrInput::Remove(tmdb_id))
-            .await?
-        {
-            RadarrOutput::Removed(lookup) => {
-                self.remove_media_files(lookup.path.as_deref()).await?;
-                Ok(RemoveOutcome::Removed(lookup.into()))
-            }
-            RadarrOutput::NotTracked(lookup) => Ok(RemoveOutcome::NotTracked(lookup.into())),
-            _ => Err("Unexpected output".into()),
+        let movie = self.radarr_client.tracked_details(tmdb_id).await?;
+        if movie.id == 0 {
+            return Ok(RemoveOutcome::NotTracked(movie.into()));
         }
+        let roots = self.radarr_client.root_folders().await?;
+        self.delete_title(MediaType::Movie, tmdb_id, movie.path.as_deref(), &roots)
+            .await?;
+        self.radarr_client
+            .untrack(movie.id)
+            .await
+            .map_err(|error| {
+                format!("Plex and disk cleanup finished, but Radarr removal failed: {error}")
+            })?;
+        Ok(RemoveOutcome::Removed(movie.into()))
     }
 
     pub async fn remove_show(
         &self,
         tvdb_id: u64,
     ) -> Result<RemoveOutcome, Box<dyn Error + Send + Sync>> {
-        match self
-            .sonarr_client
-            .make_call(SonarrInput::Remove(tvdb_id))
-            .await?
-        {
-            SonarrOutput::Removed(lookup) => {
-                self.remove_media_files(lookup.path.as_deref()).await?;
-                Ok(RemoveOutcome::Removed(lookup.into()))
-            }
-            SonarrOutput::NotTracked(lookup) => Ok(RemoveOutcome::NotTracked(lookup.into())),
-            _ => Err("Unexpected output".into()),
+        let series = self.sonarr_client.tracked_details(tvdb_id).await?;
+        if series.id == 0 {
+            return Ok(RemoveOutcome::NotTracked(series.into()));
         }
+        let roots = self.sonarr_client.root_folders().await?;
+        self.delete_title(MediaType::Show, tvdb_id, series.path.as_deref(), &roots)
+            .await?;
+        self.sonarr_client
+            .untrack(series.id)
+            .await
+            .map_err(|error| {
+                format!("Plex and disk cleanup finished, but Sonarr removal failed: {error}")
+            })?;
+        Ok(RemoveOutcome::Removed(series.into()))
     }
 
-    async fn remove_media_files(
+    async fn delete_title(
         &self,
+        kind: MediaType,
+        id: u64,
         indexed_path: Option<&str>,
+        roots: &[arr_util::RootFolder],
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
-        let Some(indexed_path) = indexed_path.filter(|path| !path.is_empty()) else {
-            return Ok(());
+        let path = Path::new(indexed_path.ok_or("The indexer did not return a media path")?);
+        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+            return Err("The indexer did not return a title path".into());
         };
-        let indexed_path = Path::new(indexed_path);
-        let mut paths = vec![indexed_path.to_path_buf()];
-
-        for (local_root, das_root) in &self.move_map {
-            if let Ok(relative) = indexed_path.strip_prefix(local_root) {
-                if !relative.as_os_str().is_empty() {
-                    paths.push(das_root.join(relative));
-                }
-            } else if let Ok(relative) = indexed_path.strip_prefix(das_root) {
-                if !relative.as_os_str().is_empty() {
-                    paths.push(local_root.join(relative));
-                }
-            }
+        if !path.is_absolute()
+            || path
+                .components()
+                .any(|part| part == std::path::Component::ParentDir)
+            || roots.iter().any(|root| path == Path::new(&root.path))
+            || self
+                .move_map
+                .iter()
+                .any(|(local, das)| path == local || path == das)
+            || !(roots.iter().any(|root| parent == Path::new(&root.path))
+                || self
+                    .move_map
+                    .iter()
+                    .any(|(local, das)| parent == local || parent == das))
+        {
+            return Err(format!(
+                "Refusing to delete a path outside a title folder: {}",
+                path.display()
+            )
+            .into());
         }
 
-        for path in paths {
-            remove_path(&path).await?;
+        // Resolve the target before Plex can unlink it. Only follow links this move map could
+        // have created, and never infer a second copy from a matching directory name alone.
+        let mut aliases = Vec::new();
+        let real = match tokio::fs::symlink_metadata(path).await {
+            Ok(metadata) => {
+                let real = tokio::fs::canonicalize(path).await.map_err(|error| {
+                    format!("Cannot resolve media path {}: {error}", path.display())
+                })?;
+                if metadata.is_symlink() {
+                    let mut moved = false;
+                    for (local, das) in &self.move_map {
+                        if parent == local && tokio::fs::canonicalize(das).await?.join(name) == real
+                        {
+                            moved = true;
+                            break;
+                        }
+                    }
+                    if !moved {
+                        return Err(format!(
+                            "Refusing to follow an unexpected link: {}",
+                            path.display()
+                        )
+                        .into());
+                    }
+                    aliases.push(path.to_path_buf());
+                } else {
+                    for (local, das) in &self.move_map {
+                        if parent != das {
+                            continue;
+                        }
+                        let alias = local.join(name);
+                        if tokio::fs::symlink_metadata(&alias)
+                            .await
+                            .is_ok_and(|meta| meta.is_symlink())
+                            && tokio::fs::canonicalize(&alias)
+                                .await
+                                .is_ok_and(|target| target == real)
+                        {
+                            aliases.push(alias);
+                        }
+                    }
+                }
+                Some(real)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                // A missing title is fine; an unavailable library is not.
+                tokio::fs::metadata(parent).await.map_err(|error| {
+                    format!("Cannot access media root {}: {error}", parent.display())
+                })?;
+                None
+            }
+            Err(error) => return Err(error.into()),
+        };
+
+        self.plex_client
+            .delete_title(kind, id)
+            .await
+            .map_err(|error| {
+                format!(
+                    "Plex deletion failed; disk cleanup and indexer removal did not run: {error}"
+                )
+            })?;
+        if let Some(path) = real {
+            if tokio::fs::symlink_metadata(&path)
+                .await
+                .is_ok_and(|meta| meta.is_symlink())
+            {
+                return Err(format!(
+                    "Media moved during disk cleanup; the indexer was not changed: {}",
+                    path.display()
+                )
+                .into());
+            }
+            remove_path(&path).await.map_err(|error| {
+                format!(
+                    "Disk cleanup failed for {}; the indexer was not changed: {error}",
+                    path.display()
+                )
+            })?;
+        }
+        for alias in aliases {
+            if let Err(error) = tokio::fs::remove_file(&alias).await {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    return Err(format!(
+                        "Link cleanup failed for {}; the indexer was not changed: {error}",
+                        alias.display()
+                    )
+                    .into());
+                }
+            }
         }
         Ok(())
     }
@@ -448,8 +551,8 @@ pub(in crate::media_bundle) mod arr_util {
     }
 
     #[derive(Deserialize)]
-    struct RootFolder {
-        path: String,
+    pub struct RootFolder {
+        pub path: String,
     }
 
     pub fn is_zero(id: &u64) -> bool {
@@ -630,7 +733,7 @@ mod arr_tests {
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
 
-    struct MockResponse(Vec<u8>);
+    struct MockResponse(Vec<u8>, u16);
 
     #[async_trait]
     impl BundleResponse for MockResponse {
@@ -639,15 +742,18 @@ mod arr_tests {
         }
 
         fn get_statuscode(&self) -> u16 {
-            200
+            self.1
         }
     }
+
+    type DeleteHandler = Arc<dyn Fn(&str) -> u16 + Send + Sync>;
 
     /// Serves canned GET responses and echoes POST bodies back, recording them.
     #[derive(Clone, Default)]
     struct MockClient {
         responses: Arc<HashMap<String, Value>>,
         posted: Arc<Mutex<Vec<(String, Value)>>>,
+        on_delete: Option<DeleteHandler>,
     }
 
     #[async_trait]
@@ -665,7 +771,7 @@ mod arr_tests {
                 .responses
                 .get(url)
                 .unwrap_or_else(|| panic!("Unexpected url: {url}"));
-            Ok(MockResponse(serde_json::to_vec(body)?))
+            Ok(MockResponse(serde_json::to_vec(body)?, 200))
         }
 
         async fn post(
@@ -678,11 +784,12 @@ mod arr_tests {
                 .lock()
                 .unwrap()
                 .push((url.to_string(), serde_json::from_slice(&body)?));
-            Ok(MockResponse(body))
+            Ok(MockResponse(body, 200))
         }
 
-        async fn delete(&self, _url: &str) -> Result<MockResponse, Box<dyn Error + Send + Sync>> {
-            Ok(MockResponse(Vec::new()))
+        async fn delete(&self, url: &str) -> Result<MockResponse, Box<dyn Error + Send + Sync>> {
+            let status = self.on_delete.as_ref().map_or(200, |handler| handler(url));
+            Ok(MockResponse(Vec::new(), status))
         }
     }
 
@@ -808,88 +915,128 @@ mod arr_tests {
     }
 
     #[tokio::test]
-    async fn remove_movie_deletes_indexer_entry_das_copy_and_local_symlink() {
-        use std::os::unix::fs::symlink;
+    async fn remove_orders_plex_disk_and_indexer_for_local_and_moved_titles() {
+        for (show, moved, indexed_on_das, plex_status) in [
+            (false, false, false, 200),
+            (false, true, true, 200),
+            (true, true, false, 200),
+            (true, true, false, 403),
+        ] {
+            let (resource, provider, id_field, id, plex_type, kind) = if show {
+                ("series", "tvdb", "tvdbId", 81189, 2, "show")
+            } else {
+                ("movie", "tmdb", "tmdbId", 603, 1, "movie")
+            };
+            let temporary = tempfile::tempdir().unwrap();
+            let library = temporary.path().join("library");
+            let das = temporary.path().join("das");
+            let local = library.join("Selected Title");
+            let real = if moved {
+                das.join("Selected Title")
+            } else {
+                local.clone()
+            };
+            std::fs::create_dir_all(&library).unwrap();
+            std::fs::create_dir_all(&real).unwrap();
+            std::fs::write(real.join("video.mkv"), b"video").unwrap();
+            if moved {
+                std::os::unix::fs::symlink(&real, &local).unwrap();
+            }
+            if show {
+                std::fs::create_dir(real.join("Season 3")).unwrap();
+                std::fs::write(real.join("Season 3").join("episode.mkv"), b"episode").unwrap();
+            }
+            let neighbor = real.with_file_name("Unrelated Title");
+            std::fs::write(&neighbor, b"keep").unwrap();
 
-        let temporary = tempfile::tempdir().unwrap();
-        let local_root = temporary.path().join("local");
-        let das_root = temporary.path().join("das");
-        let movie_path = das_root.join("The Matrix");
-        std::fs::create_dir_all(&local_root).unwrap();
-        std::fs::create_dir_all(&movie_path).unwrap();
-        std::fs::write(movie_path.join("movie.mkv"), b"movie").unwrap();
-        symlink(&movie_path, local_root.join("The Matrix")).unwrap();
-
-        let responses = HashMap::from([
-            (
-                "/api/v3/movie/lookup?term=tmdb:603".to_string(),
-                json!([{ "title": "The Matrix", "tmdbId": 603, "id": 12 }]),
-            ),
-            (
-                "/api/v3/movie/12".to_string(),
-                json!({ "title": "The Matrix", "tmdbId": 603, "id": 12, "path": movie_path }),
-            ),
-        ]);
-        let mut config = Config::default();
-        config.move_map.insert(
-            local_root.to_string_lossy().into_owned().into(),
-            das_root.to_string_lossy().into_owned().into(),
-        );
-        let client = MockClient {
-            responses: Arc::new(responses),
-            ..Default::default()
-        };
-        let bundle = MediaBundle::from_client_with_config(client, &config);
-
-        let outcome = bundle.remove_movie(603).await.unwrap();
-
-        assert!(matches!(outcome, RemoveOutcome::Removed(movie) if movie.id == 603));
-        assert!(!movie_path.exists());
-        assert!(!local_root.join("The Matrix").exists());
-        assert!(std::fs::symlink_metadata(local_root.join("The Matrix")).is_err());
-    }
-
-    #[tokio::test]
-    async fn remove_movie_deletes_das_copy_when_indexer_reports_local_symlink() {
-        use std::os::unix::fs::symlink;
-
-        let temporary = tempfile::tempdir().unwrap();
-        let local_root = temporary.path().join("local");
-        let das_root = temporary.path().join("das");
-        let movie_path = das_root.join("The Matrix");
-        let local_path = local_root.join("The Matrix");
-        std::fs::create_dir_all(&movie_path).unwrap();
-        std::fs::write(movie_path.join("movie.mkv"), b"movie").unwrap();
-        std::fs::create_dir_all(&local_root).unwrap();
-        symlink(&movie_path, &local_path).unwrap();
-
-        let responses = HashMap::from([
-            (
-                "/api/v3/movie/lookup?term=tmdb:603".to_string(),
-                json!([{ "title": "The Matrix", "tmdbId": 603, "id": 12 }]),
-            ),
-            (
-                "/api/v3/movie/12".to_string(),
-                json!({ "title": "The Matrix", "tmdbId": 603, "id": 12, "path": local_path }),
-            ),
-        ]);
-        let mut config = Config::default();
-        config.move_map.insert(
-            local_root.to_string_lossy().into_owned().into(),
-            das_root.to_string_lossy().into_owned().into(),
-        );
-        let bundle = MediaBundle::from_client_with_config(
-            MockClient {
+            let indexer = format!("/api/v3/{resource}/14");
+            let indexed_path = if indexed_on_das { &real } else { &local };
+            let title =
+                json!({ "title": "Selected Title", (id_field): id, "id": 14, "path": indexed_path });
+            let responses = HashMap::from([
+                (
+                    format!("/api/v3/{resource}/lookup?term={provider}:{id}"),
+                    json!([title]),
+                ),
+                (indexer.clone(), title),
+                ("/api/v3/rootfolder".into(), json!([{ "path": library }])),
+                (
+                    "/library/sections/all".into(),
+                    json!({ "MediaContainer": { "Directory": [
+                    { "key": "5", "type": "artist" }, { "key": "7", "type": kind }
+                ] } }),
+                ),
+                (
+                    format!("/library/sections/7/all?type={plex_type}&includeGuids=1"),
+                    json!({
+                        "MediaContainer": { "size": "2", "Metadata": [
+                            { "title": "Selected Title", "type": kind, "ratingKey": "41", "Guid": [{ "id": format!("{provider}://{}", id + 1) }] },
+                            { "title": "Alternate Title", "type": kind, "ratingKey": "81", "Guid": [{ "id": format!("{provider}://{id}") }] }
+                        ] }
+                    }),
+                ),
+            ]);
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let client = MockClient {
                 responses: Arc::new(responses),
+                on_delete: Some(Arc::new({
+                    let (calls, local, real) = (calls.clone(), local.clone(), real.clone());
+                    let indexer_delete = format!("{indexer}?deleteFiles=false");
+                    move |url| {
+                        calls.lock().unwrap().push(url.to_string());
+                        match url {
+                            "/library/metadata/81" => {
+                                assert!(local.exists() && real.join("video.mkv").exists());
+                                if plex_status == 200 {
+                                    if indexed_on_das {
+                                        std::fs::remove_file(real.join("video.mkv")).unwrap();
+                                    } else if moved {
+                                        std::fs::remove_file(&local).unwrap();
+                                    } else {
+                                        std::fs::remove_dir_all(&local).unwrap();
+                                    }
+                                }
+                                plex_status
+                            }
+                            url if url == indexer_delete => {
+                                assert!(
+                                    std::fs::symlink_metadata(&local).is_err() && !real.exists()
+                                );
+                                200
+                            }
+                            url => panic!("Unexpected DELETE: {url}"),
+                        }
+                    }
+                })),
                 ..Default::default()
-            },
-            &config,
-        );
-
-        bundle.remove_movie(603).await.unwrap();
-
-        assert!(std::fs::symlink_metadata(&local_path).is_err());
-        assert!(!movie_path.exists());
+            };
+            let mut config = Config::default();
+            config.move_map.insert(
+                library.to_string_lossy().into_owned().into(),
+                das.to_string_lossy().into_owned().into(),
+            );
+            let bundle = MediaBundle::from_client_with_config(client, &config);
+            let result = if show {
+                bundle.remove_show(id).await
+            } else {
+                bundle.remove_movie(id).await
+            };
+            let calls = calls.lock().unwrap();
+            if plex_status == 200 {
+                assert!(matches!(result.unwrap(), RemoveOutcome::Removed(title) if title.id == id));
+                assert_eq!(
+                    *calls,
+                    [
+                        "/library/metadata/81".to_string(),
+                        format!("{indexer}?deleteFiles=false")
+                    ]
+                );
+            } else {
+                assert!(result.unwrap_err().to_string().contains("403"));
+                assert_eq!(*calls, ["/library/metadata/81"]);
+                assert!(local.is_symlink() && real.join("Season 3").join("episode.mkv").exists());
+            }
+            assert_eq!(std::fs::read(neighbor).unwrap(), b"keep");
+        }
     }
-
 }

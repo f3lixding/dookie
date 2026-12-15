@@ -20,7 +20,7 @@ pub(in crate::media_bundle) struct Series {
     tvdb_id: u64,
     /// Sonarr's own id. It is only non zero when the series is already in the library.
     #[serde(default, skip_serializing_if = "arr_util::is_zero")]
-    id: u64,
+    pub id: u64,
     #[serde(default)]
     pub(in crate::media_bundle) path: Option<String>,
     #[serde(default)]
@@ -47,15 +47,12 @@ pub(in crate::media_bundle) enum SonarrInput {
     /// Adds (and monitors) the series with the given tvdb id and starts searching for it.
     Add(u64, Quality),
     SearchExisting(u64),
-    Remove(u64),
 }
 
 pub(in crate::media_bundle) enum SonarrOutput {
     Series(Vec<Series>),
     Added(AddOutcome),
     SearchQueued(Series),
-    Removed(Series),
-    NotTracked(Series),
 }
 
 #[derive(Default, Debug, Clone)]
@@ -81,6 +78,36 @@ where
             .into_iter()
             .find(|series| series.tvdb_id == tvdb_id)
             .ok_or_else(|| format!("No show found with tvdb id {tvdb_id}").into())
+    }
+
+    pub async fn tracked_details(
+        &self,
+        tvdb_id: u64,
+    ) -> Result<Series, Box<dyn Error + Send + Sync>> {
+        let lookup = self.lookup_by_id(tvdb_id).await?;
+        if lookup.id == 0 {
+            return Ok(lookup);
+        }
+        let series: Series =
+            arr_util::get_json(&self.client, &format!("/api/v3/series/{}", lookup.id)).await?;
+        if series.id != lookup.id || series.tvdb_id != tvdb_id {
+            return Err("Sonarr returned a different series than requested".into());
+        }
+        Ok(series)
+    }
+
+    pub async fn root_folders(
+        &self,
+    ) -> Result<Vec<arr_util::RootFolder>, Box<dyn Error + Send + Sync>> {
+        arr_util::get_json(&self.client, "/api/v3/rootfolder").await
+    }
+
+    pub async fn untrack(&self, id: u64) -> Result<(), Box<dyn Error + Send + Sync>> {
+        arr_util::delete(
+            &self.client,
+            &format!("/api/v3/series/{id}?deleteFiles=false"),
+        )
+        .await
     }
 }
 
@@ -143,21 +170,6 @@ where
                 )
                 .await?;
                 Ok(SonarrOutput::SearchQueued(series))
-            }
-            SonarrInput::Remove(tvdb_id) => {
-                let lookup = self.lookup_by_id(tvdb_id).await?;
-                if lookup.id == 0 {
-                    return Ok(SonarrOutput::NotTracked(lookup));
-                }
-                let series: Series =
-                    arr_util::get_json(&self.client, &format!("/api/v3/series/{}", lookup.id))
-                        .await?;
-                arr_util::delete(
-                    &self.client,
-                    &format!("/api/v3/series/{}?deleteFiles=false", series.id),
-                )
-                .await?;
-                Ok(SonarrOutput::Removed(series))
             }
         }
     }

@@ -1,7 +1,7 @@
-//! Commands to search for movies (radarr) and shows (sonarr) and to add them for tracking and
-//! downloading. Each search result carries its TMDB / TVDB ID into the add buttons.
+//! Movie and show search, tracking, and deletion commands. Search buttons carry the exact
+//! TMDB or TVDB ID selected by the user.
 
-use serenity::all::{CommandInteraction, Http};
+use serenity::all::{ButtonStyle, CommandInteraction, Http};
 use serenity::builder::{
     CreateActionRow, CreateButton, CreateCommand, CreateCommandOption, CreateEmbed,
     CreateInteractionResponseFollowup, EditInteractionResponse,
@@ -94,6 +94,7 @@ pub async fn search<C: IBundleClient>(
     media_bundle: &MediaBundle<C>,
     command: &CommandInteraction,
     http: &Http,
+    deleting: bool,
 ) -> Result<(), MediaCommandError> {
     let query = options
         .iter()
@@ -107,27 +108,42 @@ pub async fn search<C: IBundleClient>(
         })
         .ok_or(MediaCommandError::MissingOption("query"))?;
 
-    let results = match kind {
+    let mut results = match kind {
         MediaKind::Movie => media_bundle.search_movies(query).await,
         MediaKind::Show => media_bundle.search_shows(query).await,
     }
     .map_err(|why| MediaCommandError::RequestFailed(why.to_string()))?;
+    if deleting {
+        results.retain(|lookup| lookup.tracked && lookup.id != 0);
+    }
 
-    let mut cards = results
-        .iter()
-        .take(MAX_RESULTS)
-        .map(|lookup| search_card(kind, lookup));
+    let mut cards = results.iter().take(MAX_RESULTS).map(|lookup| {
+        if deleting {
+            delete_card(kind, lookup)
+        } else {
+            search_card(kind, lookup)
+        }
+    });
     let response = if let Some((embed, buttons)) = cards.next() {
+        let instruction = if deleting {
+            "Delete permanently removes the selected title and its files. For a show, this includes every season."
+        } else {
+            "Choose a quality below the title you want."
+        };
         EditInteractionResponse::new()
             .content(format!(
-                "Top {} {} results for \"{query}\". Choose a quality below the title you want.",
+                "Top {} {} results for \"{query}\". {instruction}",
                 results.len().min(MAX_RESULTS),
                 kind.noun(),
             ))
             .embed(embed)
             .components(buttons)
     } else {
-        EditInteractionResponse::new().content(format!("No {}s found for \"{query}\"", kind.noun()))
+        let tracked = if deleting { "tracked " } else { "" };
+        EditInteractionResponse::new().content(format!(
+            "No {tracked}{}s found for \"{query}\"",
+            kind.noun()
+        ))
     };
     if let Err(why) = command.edit_response(http, response).await {
         tracing::error!("Cannot send media search response: {why}");
@@ -138,6 +154,7 @@ pub async fn search<C: IBundleClient>(
     for (embed, buttons) in cards {
         let response = CreateInteractionResponseFollowup::new()
             .embed(embed)
+            .ephemeral(deleting)
             .components(buttons);
         if let Err(why) = command.create_followup(http, response).await {
             tracing::error!("Cannot send media search result: {why}");
@@ -175,16 +192,41 @@ fn search_card(kind: MediaKind, lookup: &MediaLookup) -> (CreateEmbed, Vec<Creat
     (embed, vec![CreateActionRow::Buttons(buttons)])
 }
 
+fn delete_card(kind: MediaKind, lookup: &MediaLookup) -> (CreateEmbed, Vec<CreateActionRow>) {
+    let label = match kind {
+        MediaKind::Movie => "Delete movie",
+        MediaKind::Show => "Delete entire series",
+    };
+    let button = CreateButton::new(format!("media-delete:{}:{}", kind.noun(), lookup.id))
+        .label(label)
+        .style(ButtonStyle::Danger);
+    (
+        embed(kind, lookup),
+        vec![CreateActionRow::Buttons(vec![button])],
+    )
+}
+
+pub fn parse_delete_button(custom_id: &str) -> Option<(MediaKind, u64)> {
+    let (kind, id) = custom_id.strip_prefix("media-delete:")?.split_once(':')?;
+    Some((
+        parse_kind(kind)?,
+        id.parse::<std::num::NonZeroU64>().ok()?.get(),
+    ))
+}
+
 pub fn parse_add_button(custom_id: &str) -> Option<(MediaKind, u64, Quality)> {
     let (kind, rest) = custom_id.strip_prefix("media-add:")?.split_once(':')?;
-    let kind = match kind {
-        "movie" => MediaKind::Movie,
-        "show" => MediaKind::Show,
-        _ => return None,
-    };
     let (id, quality) = rest.split_once(':')?;
     let id = id.parse::<std::num::NonZeroU64>().ok()?.get();
-    Some((kind, id, parse_quality(quality)?))
+    Some((parse_kind(kind)?, id, parse_quality(quality)?))
+}
+
+fn parse_kind(kind: &str) -> Option<MediaKind> {
+    match kind {
+        "movie" => Some(MediaKind::Movie),
+        "show" => Some(MediaKind::Show),
+        _ => None,
+    }
 }
 
 fn parse_quality(profile: &str) -> Option<Quality> {
@@ -267,27 +309,24 @@ pub async fn search_existing<C: IBundleClient>(
     )))
 }
 
-pub async fn remove<C: IBundleClient>(
+pub async fn delete_by_id<C: IBundleClient>(
     kind: MediaKind,
-    options: &[ResolvedOption<'_>],
+    id: u64,
     media_bundle: &MediaBundle<C>,
 ) -> Result<EditInteractionResponse, MediaCommandError> {
-    let id = kind.read_id(options)?;
-
     let outcome = match kind {
         MediaKind::Movie => media_bundle.remove_movie(id).await,
         MediaKind::Show => media_bundle.remove_show(id).await,
     }
     .map_err(|why| MediaCommandError::RequestFailed(why.to_string()))?;
-
     let content = match outcome {
         RemoveOutcome::Removed(lookup) => format!(
-            "Removed **{}** from {} and cleaned up its files.",
+            "Deleted **{}** and removed its {} entry.",
             display_title(&lookup),
             kind.app()
         ),
         RemoveOutcome::NotTracked(lookup) => format!(
-            "**{}** is not tracked by {}; no files were removed.",
+            "**{}** is no longer tracked by {}; nothing was deleted.",
             display_title(&lookup),
             kind.app()
         ),
@@ -340,19 +379,23 @@ pub fn register() -> Vec<CreateCommand> {
             )
             .min_int_value(1)
             .required(true);
+            let query_option = CreateCommandOption::new(
+                CommandOptionType::String,
+                "query",
+                format!("The {noun} title to search for"),
+            )
+            .required(true);
             [
                 CreateCommand::new(format!("search_{noun}"))
                     .description(format!(
                         "Search for a {noun} and show the top {MAX_RESULTS} results"
                     ))
-                    .add_option(
-                        CreateCommandOption::new(
-                            CommandOptionType::String,
-                            "query",
-                            format!("The {noun} title to search for"),
-                        )
-                        .required(true),
-                    ),
+                    .add_option(query_option.clone()),
+                CreateCommand::new(format!("remove_{noun}"))
+                    .default_member_permissions(Permissions::ADMINISTRATOR)
+                    .dm_permission(false)
+                    .description(format!("Find and permanently delete a {noun} by title"))
+                    .add_option(query_option.max_length(150)),
                 CreateCommand::new(format!("add_{noun}"))
                     .description(format!(
                         "Track and download a {noun} using the id from /search_{noun}"
@@ -371,14 +414,6 @@ pub fn register() -> Vec<CreateCommand> {
                 CreateCommand::new(format!("search_existing_{noun}"))
                     .description(format!(
                         "Search {} for releases of a tracked {noun}",
-                        kind.app()
-                    ))
-                    .add_option(id_option.clone()),
-                CreateCommand::new(format!("remove_{noun}"))
-                    .default_member_permissions(Permissions::ADMINISTRATOR)
-                    .dm_permission(false)
-                    .description(format!(
-                        "Remove a {noun} from {} and clean up its files",
                         kind.app()
                     ))
                     .add_option(id_option),
@@ -432,5 +467,37 @@ mod tests {
         }
         assert!(parse_add_button("media-add:show:0:Ultra-HD").is_none());
         assert!(parse_add_button("media-add:movie:604:unknown").is_none());
+    }
+
+    #[test]
+    fn delete_cards_bind_one_danger_button_to_the_selected_title() {
+        for (kind, id, label) in [
+            (MediaKind::Movie, 604, "Delete movie"),
+            (MediaKind::Show, 81189, "Delete entire series"),
+        ] {
+            let (_, buttons) = delete_card(
+                kind,
+                &MediaLookup {
+                    id,
+                    title: "Selected title".into(),
+                    year: 2008,
+                    overview: None,
+                    poster_url: None,
+                    tracked: true,
+                },
+            );
+            let card =
+                serde_json::to_value(EditInteractionResponse::new().components(buttons)).unwrap();
+            let buttons = card["components"][0]["components"].as_array().unwrap();
+            assert_eq!(buttons.len(), 1);
+            let button = &buttons[0];
+            assert_eq!(button["label"], label);
+            assert_eq!(button["style"], 4); // Discord's Danger style
+            let (clicked_kind, clicked_id) =
+                parse_delete_button(button["custom_id"].as_str().unwrap()).unwrap();
+            assert_eq!((clicked_kind.noun(), clicked_id), (kind.noun(), id));
+        }
+        assert!(parse_delete_button("media-delete:show:0").is_none());
+        assert!(parse_delete_button("media-add:movie:604:Ultra-HD").is_none());
     }
 }

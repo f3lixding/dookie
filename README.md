@@ -49,8 +49,7 @@ installs it as `dookiec`.
 - `/search_movie` and `/search_show` show up to five results, each with **Add 1080p** and **Add 4K** buttons. Clicking a button adds the title with the corresponding quality profile and starts a release search. The bot replies privately to the person who clicked. Titles already tracked at search time have disabled buttons; `/add_movie` and `/add_show` still work by ID.
 - `/search_existing_movie tmdb_id:<ID>` queues a release search for a movie already in Radarr.
 - `/search_existing_show tvdb_id:<ID>` queues a release search for a series already in Sonarr. Both commands accept the same IDs as `/add_movie` and `/add_show`, use the existing library settings, and can trigger downloads. A queued search does not guarantee a download.
-- `/remove_movie tmdb_id:<ID>` removes a movie from Radarr and deletes its DAS copy plus its local symlink (or local, not-yet-moved copy).
-- `/remove_show tvdb_id:<ID>` removes the entire series from Sonarr and performs the same filesystem cleanup.
+- `/remove_movie query:<title>` and `/remove_show query:<title>` privately show matching movies tracked in Radarr or series tracked in Sonarr. Their **Delete movie** and **Delete entire series** buttons permanently remove the selected title, including every season of a show. The bot deletes the matching Plex item first, cleans up remaining files and moved-media links, then removes the Radarr or Sonarr entry. Plex must allow media deletion. A failed step stops the remaining steps.
 
 The operational commands require Discord Administrator permission in the configured guild. Their replies and help are private. The bot must run as the macOS user who owns the apps and have `docker`, `pkill`, `pgrep`, and `open` on its PATH, with access to Docker Desktop. Restarts interrupt active streams or downloads; these commands do not use sudo or force-kill a service that refuses to shut down.
 

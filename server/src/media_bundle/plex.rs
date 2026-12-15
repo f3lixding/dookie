@@ -2,7 +2,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::error::Error;
 
-use crate::media_bundle::{BundleResponse, IBundleClient, ServerEntity};
+use crate::media_bundle::{arr_util, BundleResponse, IBundleClient, ServerEntity};
 
 const APP_NAME: &'static str = "Plex Media Server";
 
@@ -167,6 +167,90 @@ where
             client_id,
             plex_token,
         }
+    }
+
+    pub async fn delete_title(
+        &self,
+        kind: MediaType,
+        id: u64,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        #[derive(Deserialize)]
+        struct LibraryResponse<T> {
+            #[serde(rename = "MediaContainer")]
+            container: T,
+        }
+
+        #[derive(Deserialize)]
+        struct SectionContainer {
+            #[serde(rename = "Directory", default)]
+            sections: Vec<Section>,
+        }
+
+        #[derive(Deserialize)]
+        struct Section {
+            key: String,
+            #[serde(rename = "type")]
+            kind: String,
+        }
+
+        #[derive(Deserialize)]
+        struct TitleContainer {
+            #[serde(rename = "Metadata", default)]
+            titles: Vec<PlexTitle>,
+        }
+
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct PlexTitle {
+            #[serde(rename = "type")]
+            kind: String,
+            rating_key: Option<String>,
+            #[serde(rename = "Guid", default)]
+            external_ids: Vec<PlexGuid>,
+        }
+
+        let (section_type, item_type, provider) = match kind {
+            MediaType::Movie => ("movie", 1, "tmdb"),
+            MediaType::Show => ("show", 2, "tvdb"),
+            MediaType::Episode => return Err("Only whole Plex titles can be deleted".into()),
+        };
+        let guid = format!("{provider}://{id}");
+        let sections: LibraryResponse<SectionContainer> =
+            arr_util::get_json(&self.client, "/library/sections/all").await?;
+        let mut rating_key = None;
+        for section in sections
+            .container
+            .sections
+            .into_iter()
+            .filter(|s| s.kind == section_type)
+        {
+            let section_key = section.key.parse::<u64>()?;
+            let url =
+                format!("/library/sections/{section_key}/all?type={item_type}&includeGuids=1");
+            let items: LibraryResponse<TitleContainer> =
+                arr_util::get_json(&self.client, &url).await?;
+            for item in items.container.titles {
+                if item.kind != section_type
+                    || !item.external_ids.iter().any(|external| external.id == guid)
+                {
+                    continue;
+                }
+                let key = item
+                    .rating_key
+                    .ok_or("Plex match has no rating key")?
+                    .parse::<u64>()?;
+                if rating_key.is_some_and(|previous| previous != key) {
+                    return Err(
+                        format!("Multiple Plex items match {guid}; deletion cancelled").into(),
+                    );
+                }
+                rating_key = Some(key);
+            }
+        }
+        if let Some(key) = rating_key {
+            arr_util::delete(&self.client, &format!("/library/metadata/{key}")).await?;
+        }
+        Ok(())
     }
 }
 

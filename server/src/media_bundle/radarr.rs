@@ -20,7 +20,7 @@ pub(in crate::media_bundle) struct Movie {
     tmdb_id: u64,
     /// Radarr's own id. It is only non zero when the movie is already in the library.
     #[serde(default, skip_serializing_if = "arr_util::is_zero")]
-    id: u64,
+    pub id: u64,
     #[serde(default)]
     pub(in crate::media_bundle) path: Option<String>,
     #[serde(default)]
@@ -47,15 +47,12 @@ pub(in crate::media_bundle) enum RadarrInput {
     /// Adds (and monitors) the movie with the given tmdb id and starts searching for it.
     Add(u64, Quality),
     SearchExisting(u64),
-    Remove(u64),
 }
 
 pub(in crate::media_bundle) enum RadarrOutput {
     Movies(Vec<Movie>),
     Added(AddOutcome),
     SearchQueued(Movie),
-    Removed(Movie),
-    NotTracked(Movie),
 }
 
 #[derive(Default, Debug, Clone)]
@@ -82,6 +79,36 @@ where
             .into_iter()
             .find(|movie| movie.tmdb_id == tmdb_id)
             .ok_or_else(|| format!("No movie found with tmdb id {tmdb_id}").into())
+    }
+
+    pub async fn tracked_details(
+        &self,
+        tmdb_id: u64,
+    ) -> Result<Movie, Box<dyn Error + Send + Sync>> {
+        let lookup = self.lookup_by_id(tmdb_id).await?;
+        if lookup.id == 0 {
+            return Ok(lookup);
+        }
+        let movie: Movie =
+            arr_util::get_json(&self.client, &format!("/api/v3/movie/{}", lookup.id)).await?;
+        if movie.id != lookup.id || movie.tmdb_id != tmdb_id {
+            return Err("Radarr returned a different movie than requested".into());
+        }
+        Ok(movie)
+    }
+
+    pub async fn root_folders(
+        &self,
+    ) -> Result<Vec<arr_util::RootFolder>, Box<dyn Error + Send + Sync>> {
+        arr_util::get_json(&self.client, "/api/v3/rootfolder").await
+    }
+
+    pub async fn untrack(&self, id: u64) -> Result<(), Box<dyn Error + Send + Sync>> {
+        arr_util::delete(
+            &self.client,
+            &format!("/api/v3/movie/{id}?deleteFiles=false"),
+        )
+        .await
     }
 }
 
@@ -141,21 +168,6 @@ where
                 )
                 .await?;
                 Ok(RadarrOutput::SearchQueued(movie))
-            }
-            RadarrInput::Remove(tmdb_id) => {
-                let lookup = self.lookup_by_id(tmdb_id).await?;
-                if lookup.id == 0 {
-                    return Ok(RadarrOutput::NotTracked(lookup));
-                }
-                let movie: Movie =
-                    arr_util::get_json(&self.client, &format!("/api/v3/movie/{}", lookup.id))
-                        .await?;
-                arr_util::delete(
-                    &self.client,
-                    &format!("/api/v3/movie/{}?deleteFiles=false", movie.id),
-                )
-                .await?;
-                Ok(RadarrOutput::Removed(movie))
             }
         }
     }
