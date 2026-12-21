@@ -44,10 +44,7 @@ impl Logger<Unprimed> {
 }
 
 impl Logger<Unprimed> {
-    pub fn prime(self) -> (Logger<Primed>, WorkerGuard, tokio::sync::mpsc::Sender<()>) {
-        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
-
-        // Sets up global registry for logging
+    pub fn init_tracing(&self) -> WorkerGuard {
         let file_appender =
             RollingFileAppender::new(Rotation::DAILY, &self.log_path, "dookied.log");
         let (non_blocking, guard) = tracing_appender::non_blocking(file_appender);
@@ -55,6 +52,11 @@ impl Logger<Unprimed> {
             .with(tracing_subscriber::filter::LevelFilter::INFO)
             .with(fmt::layer().with_writer(non_blocking))
             .init();
+        guard
+    }
+
+    pub fn prime(self) -> (Logger<Primed>, tokio::sync::mpsc::Sender<()>) {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
         let path = self.log_path.clone();
 
         let handle = task::spawn(async move {
@@ -94,7 +96,7 @@ impl Logger<Unprimed> {
             _status: std::marker::PhantomData,
         };
 
-        (logger, guard, tx)
+        (logger, tx)
     }
 }
 

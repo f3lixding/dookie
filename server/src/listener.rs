@@ -11,7 +11,7 @@ use std::fs::{File, OpenOptions};
 use std::future::Future;
 use std::io;
 use std::os::unix::fs::{FileExt, FileTypeExt, MetadataExt, OpenOptionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use tokio::io::AsyncWriteExt;
@@ -23,14 +23,40 @@ use tokio::task::{self, JoinError, JoinHandle};
 
 pub const CLI_SOCKET_PATH: &str = "/tmp/dookie.sock";
 
-/// Claim the CLI socket before starting jobs. Keep the returned lock file alive for the
+#[derive(Debug)]
+pub struct CliSocketLock {
+    _file: File,
+    path: PathBuf,
+    identity: [u8; 40],
+}
+
+impl CliSocketLock {
+    /// Remove our socket before exec, without releasing or unlinking the lock.
+    pub(crate) fn unlink_for_restart(&self) -> io::Result<()> {
+        match std::fs::symlink_metadata(&self.path) {
+            Ok(metadata)
+                if metadata.file_type().is_socket() && socket_identity(&metadata) == self.identity =>
+            {
+                std::fs::remove_file(&self.path)
+            }
+            Ok(_) => Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "CLI socket path no longer identifies this daemon's socket",
+            )),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+/// Claim the CLI socket before starting jobs. Keep the returned lock alive for the
 /// process lifetime, and never unlink it: all instances must lock the same inode.
 /// Like `UnixListener::bind`, this must run inside a Tokio runtime with I/O enabled.
 /// On macOS a full live backlog can also refuse connections, so reclamation requires
 /// a matching ownership record left by a previous lock-holding instance. Untracked
 /// legacy sockets need one-time manual removal after stopping the old daemon.
 /// Linux can reclaim untracked sockets after a refused connection.
-pub fn bind_cli_socket(path: &Path) -> io::Result<(UnixListener, File)> {
+pub fn bind_cli_socket(path: &Path) -> io::Result<(UnixListener, CliSocketLock)> {
     let mut lock_path = path.as_os_str().to_owned();
     lock_path.push(".lock");
     let lock = OpenOptions::new()
@@ -114,7 +140,14 @@ pub fn bind_cli_socket(path: &Path) -> io::Result<(UnixListener, File)> {
     lock.set_len(0)?;
     lock.write_all_at(&identity, 0)?;
     lock.sync_all()?;
-    Ok((listener, lock))
+    Ok((
+        listener,
+        CliSocketLock {
+            _file: lock,
+            path: path.to_owned(),
+            identity,
+        },
+    ))
 }
 
 // A fixed-size, versioned record prevents unbounded reads of an existing lock file.
@@ -347,7 +380,7 @@ mod tests {
         assert_connects(&listener, &path).await;
         let lock_path = directory.path().join("cli.sock.lock");
         let lock_inode = std::fs::metadata(&lock_path).unwrap().ino();
-        assert_eq!(lock.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::metadata(&lock_path).unwrap().permissions().mode() & 0o777, 0o600);
         drop(listener);
         // The lifetime lock still protects the socket even when no listener remains.
         assert_eq!(
@@ -359,6 +392,21 @@ mod tests {
         let (listener, _lock) = bind_cli_socket(&path).unwrap();
         assert_eq!(std::fs::metadata(&lock_path).unwrap().ino(), lock_inode);
         assert_connects(&listener, &path).await;
+    }
+
+    #[tokio::test]
+    async fn restart_cleanup_preserves_replacement_socket() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("cli.sock");
+        let (_original, lock) = bind_cli_socket(&path).unwrap();
+        std::fs::rename(&path, directory.path().join("original.sock")).unwrap();
+        let replacement = UnixListener::bind(&path).unwrap();
+
+        assert_eq!(
+            lock.unlink_for_restart().unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_connects(&replacement, &path).await;
     }
 
     #[tokio::test]

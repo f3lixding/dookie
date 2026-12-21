@@ -65,8 +65,12 @@ fn main() -> Result<(), Box<dyn Error>> {
 #[tokio::main]
 async fn run(config_file: Vec<u8>, no_auto_update: bool) -> Result<(), Box<dyn Error>> {
     let config = Config::from_buffer(&config_file)?;
-    // Claim the singleton before spawning jobs. Both descriptors close automatically on exec.
-    let (socket, _socket_lock) = bind_cli_socket(Path::new(CLI_SOCKET_PATH))?;
+    let logger: Logger<Unprimed> = Logger::from_config(&config);
+    let guard = logger.init_tracing();
+    // Log socket startup failures even when daemonization has closed stderr.
+    let (socket, socket_lock) = bind_cli_socket(Path::new(CLI_SOCKET_PATH)).inspect_err(|error| {
+        tracing::error!(path = CLI_SOCKET_PATH, %error, "Failed to claim CLI socket");
+    })?;
     let args: Vec<_> = std::env::args_os().skip(1).collect();
 
     // We need to construct media bundle here for all the jobs that would require it
@@ -100,9 +104,7 @@ async fn run(config_file: Vec<u8>, no_auto_update: bool) -> Result<(), Box<dyn E
         .initiate_listener(socket)
         .instrument(tracing::trace_span!("listener"));
 
-    // Logging set up
-    let logger: Logger<Unprimed> = Logger::from_config(&config);
-    let (logger, guard, _logger_tx) = logger.prime();
+    let (logger, _logger_tx) = logger.prime();
 
     tokio::select! {
         _ = move_job_handle => {
@@ -128,8 +130,12 @@ async fn run(config_file: Vec<u8>, no_auto_update: bool) -> Result<(), Box<dyn E
                 return Err("Move job did not stop for update".into());
             }
             tracing::info!("Installing verified update and replacing the server process");
+            let installed = prepared.install_for_restart(&socket_lock);
+            if let Err(error) = &installed {
+                tracing::error!(%error, "Could not prepare update relaunch");
+            }
             drop(guard); // Flush logs before exec replaces the entire process.
-            let error = prepared.install().and_then(|installed| installed.exec(&args));
+            let error = installed.and_then(|installed| installed.exec(&args));
             if let Err(error) = &error {
                 if error.is::<update::RollbackIncomplete>() {
                     // Never start a potentially mismatched server/client installation.

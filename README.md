@@ -218,13 +218,15 @@ move job to finish its current batch and stop. It renames the old executables to
 to replace itself. The PID, command-line arguments, environment, and working
 directory are preserved; there is no period with two daemons running jobs.
 
-The old socket and lock descriptors close on `exec`. Startup claims
-`/tmp/dookie.sock.lock` before starting any jobs and reclaims `/tmp/dookie.sock`
-only if it is a stale socket. On macOS, reclamation also requires the ownership
-record written by this version: a socket left by an older daemon may need one
-final manual removal **after stopping that daemon**. Subsequent restarts recover
-automatically. Live servers, regular files, and symlinks are preserved. Do not
-delete the lock file; it holds the ownership record and coordinates instances.
+Before installing an update and calling `exec`, the daemon removes its own
+`/tmp/dookie.sock` while still holding `/tmp/dookie.sock.lock`. The replacement
+starts with a clear socket path. The old socket and lock descriptors close on
+`exec`. Startup claims the lock before starting any jobs and logs socket errors
+to the configured `log_path` even when running in the background. After an
+unexpected exit, startup only reclaims a stale socket. On macOS this requires
+a matching ownership record, so a socket left by an older daemon may need
+one-time manual removal **after stopping that daemon**. Live servers, regular
+files, and symlinks are preserved. Do not delete the lock file.
 
 Download, checksum, and preflight failures leave the current server untouched.
 Installation or `exec` failures roll back the binaries; after stopping the move

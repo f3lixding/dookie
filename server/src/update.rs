@@ -1,3 +1,4 @@
+use crate::CliSocketLock;
 use flate2::read::GzDecoder;
 use semver::Version;
 use serde::Deserialize;
@@ -295,8 +296,15 @@ impl PreparedUpdate {
         Ok(())
     }
 
+    /// Leave a clean socket path for both the updated binary and any rollback restart.
+    /// The caller must keep the lock alive until exec.
+    pub fn install_for_restart(self, socket_lock: &CliSocketLock) -> UpdateResult<InstalledUpdate> {
+        socket_lock.unlink_for_restart()?;
+        self.install()
+    }
+
     /// Install both files, keeping one `_bak` generation. Failures restore the old pair.
-    pub fn install(self) -> UpdateResult<InstalledUpdate> {
+    fn install(self) -> UpdateResult<InstalledUpdate> {
         for name in BINARIES {
             for path in [
                 self.install_dir.join(name),
@@ -391,7 +399,7 @@ impl InstalledUpdate {
     }
 
     /// Replaces this process, preserving its PID, arguments, environment, and working directory.
-    /// CLOEXEC closes the old listener and its lock before the new server reclaims the socket.
+    /// CLOEXEC closes the old listener and its lock before the new server binds its socket.
     pub fn exec(mut self, args: &[OsString]) -> UpdateResult<()> {
         let path = CString::new(self.server.as_os_str().as_bytes())?;
         let mut arguments = vec![path.clone()];
@@ -705,70 +713,93 @@ mod tests {
 
     #[test]
     #[serial_test::serial(socket_lock_lifetime)]
-    fn exec_preserves_pid_arguments_environment_and_releases_socket() {
+    fn update_and_rollback_relaunch_with_a_clean_socket_path() {
         if let Some(directory) = std::env::var_os("DOOKIE_EXEC_TEST_DIR") {
+            use std::os::unix::process::CommandExt;
+
             let directory = PathBuf::from(directory).canonicalize().unwrap();
             let runtime = tokio::runtime::Runtime::new().unwrap();
             let _entered = runtime.enter();
-            let (_socket, _lock) = crate::bind_cli_socket(&directory.join("cli.sock")).unwrap();
+            let path = directory.join("cli.sock");
+            let (_socket, lock) = crate::bind_cli_socket(&path).unwrap();
             fs::write(directory.join("before_pid"), std::process::id().to_string()).unwrap();
             let staging = tempfile::tempdir_in(&directory).unwrap();
+            let rollback = std::env::var_os("DOOKIE_EXEC_TEST_ROLLBACK").is_some();
             fs::copy(
                 std::env::current_exe().unwrap(),
-                staging.path().join("dookie_server"),
+                if rollback { &directory } else { staging.path() }.join("dookie_server"),
             )
             .unwrap();
+            if rollback {
+                let staged_server = staging.path().join("dookie_server");
+                fs::write(&staged_server, SERVER).unwrap();
+                fs::set_permissions(&staged_server, fs::Permissions::from_mode(0o755)).unwrap();
+            }
             fs::write(staging.path().join("dookiec"), b"replacement client").unwrap();
             let prepared = PreparedUpdate {
                 staging,
-                install_dir: directory,
+                install_dir: directory.clone(),
                 version: Version::new(1, 2, 3),
             };
-            prepared
-                .install()
-                .unwrap()
-                .exec(&[
-                    "--exact".into(),
-                    "update::tests::replacement_process_probe".into(),
-                    "--nocapture".into(),
-                ])
-                .unwrap();
-            unreachable!("exec should replace this process");
+            let installed = prepared.install_for_restart(&lock).unwrap();
+            assert_eq!(
+                crate::bind_cli_socket(&path).unwrap_err().kind(),
+                io::ErrorKind::AddrInUse
+            );
+            let args = [
+                "--exact".into(),
+                "update::tests::replacement_process_probe".into(),
+            ];
+            let error = installed.exec(&args).unwrap_err();
+            assert!(rollback, "exec failed: {error}");
+            assert!(error.is::<io::Error>(), "rollback failed: {error}");
+            assert_eq!(fs::read(directory.join("dookiec")).unwrap(), b"old client");
+            let error = Command::new(directory.join("dookie_server"))
+                .args(args)
+                .exec();
+            panic!("rollback restart failed: {error}");
         }
-        let directory = original_installation();
-        let output = Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "update::tests::exec_preserves_pid_arguments_environment_and_releases_socket",
-                "--nocapture",
-            ])
-            .env("DOOKIE_EXEC_TEST_DIR", directory.path())
-            .env("DOOKIE_EXEC_TEST_VALUE", "preserved")
-            .current_dir(directory.path())
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert_eq!(
-            fs::read(directory.path().join("before_pid")).unwrap(),
-            fs::read(directory.path().join("after_pid")).unwrap()
-        );
-        assert_eq!(
-            fs::read(directory.path().join("dookie_server_bak")).unwrap(),
-            b"old server"
-        );
-        assert_eq!(
-            fs::read(directory.path().join("dookiec_bak")).unwrap(),
-            b"old client"
-        );
-        assert_eq!(
-            fs::read(directory.path().join("dookiec")).unwrap(),
-            b"replacement client"
-        );
+        for rollback in [false, true] {
+            let directory = original_installation();
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command
+                .args([
+                    "--exact",
+                    "update::tests::update_and_rollback_relaunch_with_a_clean_socket_path",
+                    "--nocapture",
+                ])
+                .env("DOOKIE_EXEC_TEST_DIR", directory.path())
+                .env("DOOKIE_EXEC_TEST_VALUE", "preserved")
+                .current_dir(directory.path());
+            if rollback {
+                command.env("DOOKIE_EXEC_TEST_ROLLBACK", "1");
+            }
+            let output = command.output().unwrap();
+            assert!(
+                output.status.success(),
+                "rollback={rollback}\n{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(
+                fs::read(directory.path().join("before_pid")).unwrap(),
+                fs::read(directory.path().join("after_pid")).unwrap()
+            );
+            if !rollback {
+                assert_eq!(
+                    fs::read(directory.path().join("dookie_server_bak")).unwrap(),
+                    b"old server"
+                );
+                assert_eq!(
+                    fs::read(directory.path().join("dookiec_bak")).unwrap(),
+                    b"old client"
+                );
+                assert_eq!(
+                    fs::read(directory.path().join("dookiec")).unwrap(),
+                    b"replacement client"
+                );
+            }
+        }
     }
 
     #[test]
@@ -785,6 +816,8 @@ mod tests {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         runtime.block_on(async {
             let path = directory.join("cli.sock");
+            assert!(!path.exists(), "relaunch inherited a stale socket path");
+            assert!(directory.join("cli.sock.lock").is_file());
             let (listener, _lock) = crate::bind_cli_socket(&path).unwrap();
             let _client = tokio::net::UnixStream::connect(&path).await.unwrap();
             listener.accept().await.unwrap();
