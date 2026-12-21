@@ -176,20 +176,24 @@ fn search_card(kind: MediaKind, lookup: &MediaLookup) -> (CreateEmbed, Vec<Creat
             },
             true,
         );
+    (embed, vec![add_buttons(kind, lookup.id, lookup.tracked)])
+}
+
+pub(super) fn add_buttons(kind: MediaKind, id: u64, tracked: bool) -> CreateActionRow {
     let buttons = ADD_QUALITIES
         .into_iter()
         .map(|(quality, label)| {
             CreateButton::new(format!(
                 "media-add:{}:{}:{}",
                 kind.noun(),
-                lookup.id,
+                id,
                 quality.profile_name()
             ))
             .label(label)
-            .disabled(lookup.tracked)
+            .disabled(tracked)
         })
         .collect();
-    (embed, vec![CreateActionRow::Buttons(buttons)])
+    CreateActionRow::Buttons(buttons)
 }
 
 fn delete_card(kind: MediaKind, lookup: &MediaLookup) -> (CreateEmbed, Vec<CreateActionRow>) {

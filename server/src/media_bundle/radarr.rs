@@ -4,7 +4,7 @@ use crate::media_bundle::{
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
-use std::error::Error;
+use std::{collections::HashSet, error::Error};
 
 const APP_NAME: &'static str = "Radarr";
 
@@ -69,6 +69,16 @@ where
 {
     pub fn new(client: C) -> Self {
         Self { client }
+    }
+
+    pub async fn tracked_ids(&self) -> Result<HashSet<u64>, Box<dyn Error + Send + Sync>> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct TrackedMovie {
+            tmdb_id: u64,
+        }
+        let movies: Vec<TrackedMovie> = arr_util::get_json(&self.client, "/api/v3/movie").await?;
+        Ok(movies.into_iter().map(|movie| movie.tmdb_id).collect())
     }
 
     async fn lookup_by_id(&self, tmdb_id: u64) -> Result<Movie, Box<dyn Error + Send + Sync>> {

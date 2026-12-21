@@ -60,10 +60,12 @@ qBittorrent commands authenticate through its Web API login. Configure `qbit_tor
 `/recommendations` returns up to five movies and five shows from TMDB's weekly
 trending feeds. It preserves the provider's trend order (not the separate
 `popularity` score), excludes adult-flagged entries, skips duplicates within each
-category and empty titles, and links each pick to TMDB. Each card includes a
-cover-art thumbnail when TMDB provides a poster; missing artwork leaves the
-text card intact. There are no runtime LLM
-calls, personalized rankings, downloads, or Plex-availability checks.
+category and empty titles, and links each pick to TMDB. It skips titles already
+tracked in Radarr or Sonarr and fills their slots with the next eligible titles
+in the feed. Each pick gets its own card with the same **Add 1080p** and **Add 4K**
+buttons as search, plus a cover-art thumbnail when TMDB provides a poster.
+Recommendations don't use an LLM, personalize rankings, check Plex availability,
+or start a release search until someone chooses to add a title.
 
 The command is available to members in the configured guild's general channel.
 Results are public there; requests elsewhere get a private redirect. Configure
@@ -86,14 +88,15 @@ the `api_key` query parameter over HTTPS. Keep the YAML private and out of Git;
 do not log request URLs containing the key.
 Old configs still load; without these settings the command explains what is
 missing. The bot needs View Channel, Send Messages, and Embed Links in general.
-Successful results are cached in memory for one hour; simultaneous requests
-share a refresh. Requests time out after 15 seconds. Provider errors are reported
-without credentials or response bodies; failed refreshes do not return expired
-results or partial movie/show lists.
+TMDB rankings and resolved show IDs are cached in memory for one hour;
+simultaneous requests share a refresh. The bot checks what Radarr and Sonarr
+track each time it prepares recommendations. TMDB requests time out after
+15 seconds. Provider errors are reported without credentials or response bodies;
+failed requests do not return expired results or partial movie/show lists.
 
-Movies show TMDB IDs usable with `/add_movie`. Shows also link to TMDB, but
-`/add_show` requires a **TVDB** ID: use `/search_show query:<title>` first. No
-TMDB show ID is passed off as a TVDB ID.
+Movie cards use TMDB IDs. Show cards link to TMDB but use TVDB IDs for adding
+to Sonarr. Shows with no TVDB ID are skipped because their buttons couldn't add
+them.
 
 Sources: TMDB documents both
 [`/3/trending/movie/week`](https://developer.themoviedb.org/reference/trending-movies)

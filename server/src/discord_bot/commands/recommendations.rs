@@ -1,15 +1,24 @@
 //! Weekly trend picks, preserving TMDB's ranking rather than re-sorting by popularity.
-use std::{collections::HashSet, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::Duration,
+};
 
 use chrono::{DateTime, Datelike, Days, NaiveTime, TimeZone, Utc, Weekday};
 use chrono_tz::America::Los_Angeles;
 use serde::Deserialize;
 use serenity::all::{
-    ChannelId, ChannelType, CreateAllowedMentions, CreateCommand, CreateEmbed, CreateEmbedFooter,
+    ChannelId, ChannelType, CommandInteraction, CreateActionRow, CreateAllowedMentions,
+    CreateCommand, CreateEmbed, CreateEmbedFooter, CreateInteractionResponseFollowup,
     CreateMessage, EditInteractionResponse, GuildId, Http,
 };
 use tokio::{sync::Mutex, time::Instant};
 
+use super::media::{add_buttons, MediaKind};
+use crate::{IBundleClient, MediaBundle};
+
+const TMDB_URL: &str = "https://api.themoviedb.org/3";
 const CACHE_TTL: Duration = Duration::from_secs(3600);
 const MAX_RESULTS: usize = 5;
 
@@ -72,10 +81,16 @@ struct ExternalIds {
     tvdb_id: Option<u64>,
 }
 
+struct Rankings {
+    movies: Vec<TrendingItem>,
+    shows: Vec<TrendingItem>,
+    tvdb_ids: HashMap<u64, Option<u64>>,
+}
+
 pub struct Recommendations {
     client: reqwest::Client,
     api_key: String,
-    cache: Mutex<Option<(Instant, Vec<CreateEmbed>)>>,
+    cache: Mutex<Option<(Instant, Rankings)>>,
 }
 
 impl Recommendations {
@@ -87,24 +102,53 @@ impl Recommendations {
         }
     }
 
-    pub async fn run(&self) -> Result<EditInteractionResponse, String> {
-        self.run_at("https://api.themoviedb.org/3").await
-    }
-
-    async fn run_at(&self, base_url: &str) -> Result<EditInteractionResponse, String> {
-        let (content, embeds) = self.content_at(base_url).await?;
-        Ok(EditInteractionResponse::new()
+    pub async fn run<C: IBundleClient>(
+        &self,
+        media_bundle: &MediaBundle<C>,
+        command: &CommandInteraction,
+        http: &Http,
+    ) -> Result<(), String> {
+        let (content, cards) = self.content_at(TMDB_URL, media_bundle).await?;
+        let mut cards = cards.into_iter();
+        let mut response = EditInteractionResponse::new()
             .content(content)
-            .allowed_mentions(CreateAllowedMentions::new())
-            .embeds(embeds))
+            .allowed_mentions(CreateAllowedMentions::new());
+        if let Some((embed, buttons)) = cards.next() {
+            response = response.embed(embed).components(vec![buttons]);
+        }
+        if let Err(why) = command.edit_response(http, response).await {
+            tracing::error!("Cannot send recommendations response: {why}");
+            return Ok(());
+        }
+        // Discord attaches buttons to messages, so each remaining title gets its own follow-up.
+        for (embed, buttons) in cards {
+            let response = CreateInteractionResponseFollowup::new()
+                .embed(embed)
+                .components(vec![buttons])
+                .allowed_mentions(CreateAllowedMentions::new());
+            if let Err(why) = command.create_followup(http, response).await {
+                tracing::error!("Cannot send recommendation card: {why}");
+                break;
+            }
+        }
+        Ok(())
     }
 
-    async fn content_at(&self, base_url: &str) -> Result<(&'static str, Vec<CreateEmbed>), String> {
+    async fn content_at<C: IBundleClient>(
+        &self,
+        base_url: &str,
+        media_bundle: &MediaBundle<C>,
+    ) -> Result<(&'static str, Vec<(CreateEmbed, CreateActionRow)>), String> {
         if self.api_key.trim().is_empty() {
             return Err("Recommendations need a configured TMDB API key (tmdb_api_key).".into());
         }
-        // Coalesce simultaneous requests as well as caching successes. Never reuse stale picks
-        // after an error or cache a partial movie/TV response as a complete recommendation list.
+        // Tracking can change at any time, even when the TMDB rankings are still fresh.
+        let (tracked_movies, tracked_shows) =
+            media_bundle.tracked_media_ids().await.map_err(|_| {
+                "Could not check tracked titles in Radarr or Sonarr. Please try again later."
+            })?;
+        // Cache the rankings, including candidates below the display limit, so new adds can
+        // be replaced on the next request without waiting for a TMDB refresh.
         let mut cache = self.cache.lock().await;
         if cache
             .as_ref()
@@ -114,40 +158,67 @@ impl Recommendations {
                 self.get::<TrendingPage>(base_url, "/trending/movie/week", "movie trending"),
                 self.get::<TrendingPage>(base_url, "/trending/tv/week", "tv trending")
             )?;
-            let mut embeds: Vec<_> = picks(movies, "movie")
-                .into_iter()
-                .map(|item| {
-                    let id = format!("TMDB ID: {}", item.id);
-                    embed(item, "movie", id)
-                })
-                .collect();
-            // /add_show takes a TVDB id, so show that instead of the TMDB id it cannot use.
-            for item in picks(shows, "tv") {
-                let path = format!("/tv/{}/external_ids", item.id);
-                let ids: ExternalIds = self.get(base_url, &path, "tv external ids").await?;
-                let id = match ids.tvdb_id.filter(|id| *id != 0) {
-                    Some(id) => format!("TVDB ID: {id}"),
-                    None => "No TVDB ID yet".to_string(),
-                };
-                embeds.push(embed(item, "tv", id));
-            }
-            *cache = Some((Instant::now(), embeds));
+            *cache = Some((
+                Instant::now(),
+                Rankings {
+                    movies: picks(movies, "movie"),
+                    shows: picks(shows, "tv"),
+                    tvdb_ids: HashMap::new(),
+                },
+            ));
         }
-        let embeds = cache.as_ref().unwrap().1.clone();
-        let content = if embeds.is_empty() {
-            "TMDB returned no eligible weekly movie or show recommendations."
+        let (_, rankings) = cache.as_mut().unwrap();
+        let mut cards: Vec<_> = rankings
+            .movies
+            .iter()
+            .filter(|item| !tracked_movies.contains(&item.id))
+            .take(MAX_RESULTS)
+            .map(|item| {
+                (
+                    embed(item, "movie", format!("TMDB ID: {}", item.id)),
+                    add_buttons(MediaKind::Movie, item.id, false),
+                )
+            })
+            .collect();
+        let mut seen_tvdb = tracked_shows;
+        let mut show_count = 0;
+        for item in &rankings.shows {
+            let tvdb_id = match rankings.tvdb_ids.entry(item.id) {
+                std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    let path = format!("/tv/{}/external_ids", item.id);
+                    let ids: ExternalIds = self.get(base_url, &path, "tv external ids").await?;
+                    *entry.insert(ids.tvdb_id.filter(|id| *id != 0))
+                }
+            };
+            // Sonarr tracks and adds shows by TVDB ID, not the TMDB ID used for ranking.
+            let Some(id) = tvdb_id.filter(|id| seen_tvdb.insert(*id)) else {
+                continue;
+            };
+            cards.push((
+                embed(item, "tv", format!("TVDB ID: {id}")),
+                add_buttons(MediaKind::Show, id, false),
+            ));
+            show_count += 1;
+            if show_count == MAX_RESULTS {
+                break;
+            }
+        }
+        let content = if cards.is_empty() {
+            "No eligible untracked movies or shows in this week's TMDB trending results."
         } else {
-            "Weekly trending picks — up to 5 movies and 5 shows, in TMDB trend order. Adult-flagged titles excluded. Not personalized; Plex availability is not checked.\nMovies: use /add_movie with the TMDB ID. Shows: use /add_show with the TVDB ID.\nThis product uses the TMDB API but is not endorsed or certified by TMDB."
+            "Weekly trending picks: up to 5 untracked movies and 5 untracked shows in TMDB trend order. Choose a quality below the title you want. Adult-flagged titles excluded. Plex availability is not checked.\nThis product uses the TMDB API but is not endorsed or certified by TMDB."
         };
-        Ok((content, embeds))
+        Ok((content, cards))
     }
 
-    pub async fn post_weekly(
+    pub async fn post_weekly<C: IBundleClient>(
         self: Arc<Self>,
         http: Arc<Http>,
         guild: GuildId,
         channel: Option<ChannelId>,
         schedule: Option<WeeklySchedule>,
+        media_bundle: MediaBundle<C>,
     ) {
         let (Some(channel), Some(schedule)) = (channel, schedule) else {
             std::future::pending::<()>().await;
@@ -169,15 +240,24 @@ impl Recommendations {
                     continue;
                 }
             }
-            match self.content_at("https://api.themoviedb.org/3").await {
-                Ok((content, embeds)) => {
-                    let message = CreateMessage::new()
-                        .content(content)
-                        .embeds(embeds)
-                        .allowed_mentions(CreateAllowedMentions::new());
-                    if channel.send_message(&http, message).await.is_err() {
-                        // Do not retry an ambiguous send: it may already have reached Discord.
-                        tracing::error!("Weekly recommendations could not be delivered");
+            match self.content_at(TMDB_URL, &media_bundle).await {
+                Ok((content, cards)) => {
+                    let mut messages = cards.into_iter().map(|(embed, buttons)| {
+                        CreateMessage::new().embed(embed).components(vec![buttons])
+                    });
+                    let first = messages.next().unwrap_or_default().content(content);
+                    for message in std::iter::once(first).chain(messages) {
+                        if let Err(why) = channel
+                            .send_message(
+                                &http,
+                                message.allowed_mentions(CreateAllowedMentions::new()),
+                            )
+                            .await
+                        {
+                            // Do not retry an ambiguous send: it may already have reached Discord.
+                            tracing::error!("Weekly recommendations could not be delivered: {why}");
+                            break;
+                        }
                     }
                 }
                 Err(error) => tracing::error!("Weekly recommendations skipped: {error}"),
@@ -220,29 +300,39 @@ fn picks(page: TrendingPage, kind: &str) -> Vec<TrendingItem> {
     page.results
         .into_iter()
         .filter(|item| {
-            let title = if kind == "movie" { &item.title } else { &item.name };
+            let title = if kind == "movie" {
+                &item.title
+            } else {
+                &item.name
+            };
             !item.adult
                 && item.id != 0
                 && title.as_ref().is_some_and(|title| !title.trim().is_empty())
                 && seen.insert(item.id)
         })
-        .take(MAX_RESULTS)
         .collect()
 }
 
 /// `id` is the footer's id line: the id the matching add command takes.
-fn embed(item: TrendingItem, kind: &str, id: String) -> CreateEmbed {
+fn embed(item: &TrendingItem, kind: &str, id: String) -> CreateEmbed {
     let (label, title, date) = if kind == "movie" {
-        ("Movie", item.title.unwrap_or_default(), item.release_date)
+        (
+            "Movie",
+            item.title.as_deref().unwrap_or_default(),
+            &item.release_date,
+        )
     } else {
-        ("Show", item.name.unwrap_or_default(), item.first_air_date)
+        (
+            "Show",
+            item.name.as_deref().unwrap_or_default(),
+            &item.first_air_date,
+        )
     };
     let year = date
         .as_deref()
         .and_then(|s| s.split('-').next())
         .filter(|s| s.len() == 4 && s.bytes().all(|b| b.is_ascii_digit()));
-    // Keep all ten embeds below Discord's combined 6,000-character limit, including
-    // supplementary Unicode characters counted as two UTF-16 units by Discord.
+    // Keep cards compact and titles within Discord's limit even for supplementary Unicode.
     let title: String = title.chars().take(80).collect();
     let title = match year {
         Some(year) => format!("{label}: {title} ({year})"),
@@ -253,13 +343,18 @@ fn embed(item: TrendingItem, kind: &str, id: String) -> CreateEmbed {
         .url(format!("https://www.themoviedb.org/{kind}/{}", item.id))
         .description(
             item.overview
+                .as_deref()
                 .unwrap_or_default()
                 .chars()
                 .take(150)
                 .collect::<String>(),
         )
         .footer(CreateEmbedFooter::new(format!("TMDB weekly trends · {id}")));
-    if let Some(path) = item.poster_path.filter(|path| !path.trim().is_empty()) {
+    if let Some(path) = item
+        .poster_path
+        .as_deref()
+        .filter(|path| !path.trim().is_empty())
+    {
         embed = embed.thumbnail(format!("https://image.tmdb.org/t/p/w185{path}"));
     }
     embed
@@ -274,9 +369,22 @@ pub fn register() -> CreateCommand {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{BundleClient, Config};
     use axum::{extract::Request, http::StatusCode, routing::get, Json, Router};
     use serde_json::{json, Value};
-    use std::future::IntoFuture;
+    use std::{
+        future::IntoFuture,
+        sync::atomic::{AtomicBool, Ordering},
+    };
+
+    fn bundle_at(port: u16) -> MediaBundle<BundleClient> {
+        let config = Config {
+            radarr_port: port,
+            sonarr_port: port,
+            ..Default::default()
+        };
+        MediaBundle::from_client_with_config(BundleClient::default(), &config)
+    }
 
     #[test]
     fn weekly_schedule_uses_pacific_calendar_without_startup_or_dst_duplicates() {
@@ -306,17 +414,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn recommendations_use_weekly_feeds_filter_and_cache_without_mixing_ids() {
+    async fn recommendations_backfill_tracked_titles_and_bind_buttons_to_untracked_ids() {
         async fn feed(request: Request) -> Json<Value> {
             assert!(!request.headers().contains_key("authorization"));
             assert_eq!(
                 request.uri().query(),
                 Some("language=en-US&api_key=test-api-key")
             );
-            match request.uri().path() {
-                "/tv/8/external_ids" => return Json(json!({"id": 8, "tvdb_id": 81189})),
-                "/tv/9/external_ids" => return Json(json!({"id": 9, "tvdb_id": null})),
-                _ => {}
+            if let Some(path) = request.uri().path().strip_prefix("/tv/") {
+                let id = path
+                    .strip_suffix("/external_ids")
+                    .unwrap()
+                    .parse::<u64>()
+                    .unwrap();
+                return Json(json!({"id": id, "tvdb_id": (id != 9).then_some(81181 + id)}));
             }
             let is_movie = request.uri().path() == "/trending/movie/week";
             let rows = if is_movie {
@@ -324,51 +435,105 @@ mod tests {
                     {"id": 1, "adult": true, "title": "Adult"},
                     {"id": 8, "adult": false, "title": "Weekly first", "popularity": 1, "release_date": "2025-10-01", "poster_path": "/movie-cover.jpg"},
                     {"id": 8, "adult": false, "title": "Duplicate"},
-                    {"id": 2, "adult": false, "title": "Weekly second", "popularity": 9999, "poster_path": null},
+                    {"id": 2, "adult": false, "title": "Weekly second"},
                     {"id": 0, "adult": false, "title": "Invalid"},
                     {"id": 3, "adult": false, "title": " "},
-                    {"id": 4, "adult": false, "title": "Fourth", "poster_path": ""},
-                    {"id": 5, "adult": false, "title": "Fifth"},
+                    {"id": 4, "adult": false, "title": "Fourth", "popularity": 9999, "poster_path": ""},
+                    {"id": 5, "adult": false, "title": "Fifth", "poster_path": null},
                     {"id": 6, "adult": false, "title": "Sixth"},
-                    {"id": 7, "adult": false, "title": "Over limit"}
+                    {"id": 7, "adult": false, "title": "Replacement"},
+                    {"id": 18, "adult": false, "title": "Over limit"}
                 ])
             } else {
-                json!([
-                    {"id": 8, "adult": false, "name": "A show", "first_air_date": "2024-03-02", "overview": "é".repeat(1000), "poster_path": "/show-cover.jpg"},
-                    {"id": 9, "adult": false, "name": "Brand new show"}
-                ])
+                let mut rows = vec![
+                    json!({"id": 8, "adult": false, "name": "A show", "first_air_date": "2024-03-02", "overview": "é".repeat(1000), "poster_path": "/show-cover.jpg"}),
+                    json!({"id": 9, "adult": false, "name": "Brand new show"}),
+                ];
+                rows.extend(
+                    (10..=15)
+                        .map(|id| json!({"id": id, "adult": false, "name": format!("Show {id}")})),
+                );
+                json!(rows)
             };
             Json(json!({"results": rows}))
         }
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
+        let address = listener.local_addr().unwrap();
+        let url = format!("http://{address}");
+        let bundle = bundle_at(address.port());
+        let added_movie = Arc::new(AtomicBool::new(false));
+        let tracked = added_movie.clone();
         let server = tokio::spawn(
             axum::serve(
                 listener,
                 Router::new()
                     .route("/trending/movie/week", get(feed))
                     .route("/trending/tv/week", get(feed))
-                    .route("/tv/8/external_ids", get(feed))
-                    .route("/tv/9/external_ids", get(feed)),
+                    .route("/tv/:id/external_ids", get(feed))
+                    .route(
+                        "/api/v3/movie",
+                        get(move || async move {
+                            let mut movies =
+                                vec![json!({"id": 8, "tmdbId": 2, "monitored": false})];
+                            if tracked.load(Ordering::SeqCst) {
+                                movies.push(json!({"id": 52, "tmdbId": 8}));
+                            }
+                            Json(movies)
+                        }),
+                    )
+                    .route(
+                        "/api/v3/series",
+                        get(|| async { Json(json!([{"id": 8, "tvdbId": 81191}])) }),
+                    ),
             )
             .into_future(),
         );
         let recommendations = Recommendations::new("test-api-key".into());
-        let first = serde_json::to_value(recommendations.run_at(&url).await.unwrap()).unwrap();
-        server.abort();
-        let cached =
-            serde_json::to_value(recommendations.run_at("http://127.0.0.1:0").await.unwrap())
-                .unwrap();
-        assert_eq!(first, cached);
-        let embeds = first["embeds"].as_array().unwrap();
-        assert_eq!(embeds.len(), 7);
-        // Movies keep the TMDB id /add_movie takes; shows carry the TVDB id /add_show takes.
-        assert_eq!(embeds[0]["footer"]["text"], "TMDB weekly trends · TMDB ID: 8");
-        assert_eq!(embeds[5]["footer"]["text"], "TMDB weekly trends · TVDB ID: 81189");
-        assert_eq!(embeds[6]["footer"]["text"], "TMDB weekly trends · No TVDB ID yet");
+        let (content, cards) = recommendations.content_at(&url, &bundle).await.unwrap();
+        assert!(content.contains("Choose a quality"));
+        assert_eq!(cards.len(), 10);
+        let mut embeds = Vec::new();
+        for ((embed, row), (kind, id)) in cards.into_iter().zip([
+            ("movie", 8),
+            ("movie", 4),
+            ("movie", 5),
+            ("movie", 6),
+            ("movie", 7),
+            ("show", 81189),
+            ("show", 81192),
+            ("show", 81193),
+            ("show", 81194),
+            ("show", 81195),
+        ]) {
+            let message =
+                serde_json::to_value(CreateMessage::new().embed(embed).components(vec![row]))
+                    .unwrap();
+            assert_eq!(message["embeds"].as_array().unwrap().len(), 1);
+            embeds.push(message["embeds"][0].clone());
+            let buttons = message["components"][0]["components"].as_array().unwrap();
+            assert_eq!(buttons.len(), 2);
+            for (button, (profile, label)) in buttons
+                .iter()
+                .zip([("HD-1080p", "Add 1080p"), ("Ultra-HD", "Add 4K")])
+            {
+                assert_eq!(button["label"], label);
+                assert_eq!(button["disabled"], false);
+                assert_eq!(
+                    button["custom_id"],
+                    format!("media-add:{kind}:{id}:{profile}")
+                );
+            }
+        }
+        assert_eq!(
+            embeds[0]["footer"]["text"],
+            "TMDB weekly trends · TMDB ID: 8"
+        );
+        assert_eq!(
+            embeds[5]["footer"]["text"],
+            "TMDB weekly trends · TVDB ID: 81189"
+        );
         assert_eq!(embeds[0]["title"], "Movie: Weekly first (2025)");
-        assert_eq!(embeds[1]["title"], "Movie: Weekly second");
-        assert_eq!(embeds[4]["url"], "https://www.themoviedb.org/movie/6");
+        assert_eq!(embeds[4]["url"], "https://www.themoviedb.org/movie/7");
         assert_eq!(embeds[5]["title"], "Show: A show (2024)");
         assert_eq!(embeds[5]["url"], "https://www.themoviedb.org/tv/8");
         assert_eq!(
@@ -389,16 +554,33 @@ mod tests {
             embeds[5]["description"].as_str().unwrap().chars().count(),
             150
         );
-        assert!(first["content"].as_str().unwrap().contains("/add_show with the TVDB ID"));
-        assert_eq!(first["allowed_mentions"]["parse"], json!([]));
+        // A newly tracked movie is replaced even when TMDB is unreachable and ranking is cached.
+        added_movie.store(true, Ordering::SeqCst);
+        let unavailable = "http://127.0.0.1:0";
+        let (_, cached) = recommendations
+            .content_at(unavailable, &bundle)
+            .await
+            .unwrap();
+        assert_eq!(cached.len(), 10);
+        assert_eq!(
+            serde_json::to_value(&cached[0].0).unwrap()["title"],
+            "Movie: Fourth"
+        );
+        assert_eq!(
+            serde_json::to_value(&cached[4].0).unwrap()["url"],
+            "https://www.themoviedb.org/movie/18"
+        );
 
         // Expired results must fail rather than silently claiming stale data is current.
         recommendations.cache.lock().await.as_mut().unwrap().0 = Instant::now() - CACHE_TTL;
-        assert!(recommendations.run_at("http://127.0.0.1:0").await.is_err());
+        assert!(recommendations
+            .content_at(unavailable, &bundle)
+            .await
+            .is_err());
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
-        let server = tokio::spawn(
+        let unauthorized_server = tokio::spawn(
             axum::serve(
                 listener,
                 Router::new().fallback(get(|| async {
@@ -407,16 +589,22 @@ mod tests {
             )
             .into_future(),
         );
-        let error = recommendations.run_at(&url).await.unwrap_err();
+        let error = recommendations.content_at(&url, &bundle).await.unwrap_err();
         assert!(error.contains("401"));
         assert!(!error.contains("secret"));
         assert!(!error.contains("test-api-key"));
-        server.abort();
+        unauthorized_server.abort();
         assert!(Recommendations::new(String::new())
-            .run()
+            .content_at(unavailable, &bundle)
             .await
             .unwrap_err()
             .contains("tmdb_api_key"));
+        assert!(recommendations
+            .content_at(&url, &bundle_at(0))
+            .await
+            .unwrap_err()
+            .contains("check tracked titles"));
+        server.abort();
     }
 
     #[tokio::test]
@@ -433,29 +621,33 @@ mod tests {
             ),
         ] {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let url = format!("http://{}", listener.local_addr().unwrap());
+            let address = listener.local_addr().unwrap();
+            let url = format!("http://{address}");
+            let bundle = bundle_at(address.port());
             let server = tokio::spawn(
                 axum::serve(
                     listener,
                     Router::new()
                         .route("/trending/movie/week", get(move || async move { movie }))
-                        .route("/trending/tv/week", get(move || async move { tv })),
+                        .route("/trending/tv/week", get(move || async move { tv }))
+                        .route("/api/v3/movie", get(|| async { "[]" }))
+                        .route("/api/v3/series", get(|| async { "[]" })),
                 )
                 .into_future(),
             );
             let recommendations = Recommendations::new("test-api-key".into());
-            let result = recommendations.run_at(&url).await;
+            let result = recommendations.content_at(&url, &bundle).await;
             if let Some(expected) = expected_error {
                 assert!(result.unwrap_err().contains(expected));
-                // A failed refresh must not cache partial results.
-                assert!(recommendations.run_at("http://127.0.0.1:0").await.is_err());
+                // A failed request must not return a partial set of cards from cache.
+                assert!(recommendations
+                    .content_at("http://127.0.0.1:0", &bundle)
+                    .await
+                    .is_err());
             } else {
-                let response = serde_json::to_value(result.unwrap()).unwrap();
-                assert!(response["content"]
-                    .as_str()
-                    .unwrap()
-                    .contains("no eligible"));
-                assert_eq!(response["embeds"], json!([]));
+                let (content, cards) = result.unwrap();
+                assert!(content.starts_with("No eligible"));
+                assert!(cards.is_empty());
             }
             server.abort();
         }
@@ -471,9 +663,12 @@ mod tests {
         let embeds: Vec<_> = ["movie", "tv"]
             .into_iter()
             .flat_map(|kind| {
-                picks(serde_json::from_value(json!({"results": rows})).unwrap(), kind)
-                    .into_iter()
-                    .map(|item| embed(item, kind, longest_id.clone()))
+                picks(
+                    serde_json::from_value(json!({"results": rows})).unwrap(),
+                    kind,
+                )
+                .into_iter()
+                .map(|item| embed(&item, kind, longest_id.clone()))
             })
             .collect();
         assert_eq!(embeds.len(), 10);

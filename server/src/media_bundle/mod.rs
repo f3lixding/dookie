@@ -14,6 +14,7 @@ pub use qbit::TorrentInfo;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::error::Error;
 use std::marker::Unpin;
 use std::path::{Path, PathBuf};
@@ -218,6 +219,15 @@ where
                 .map(|(src, dst)| (PathBuf::from(src.as_ref()), PathBuf::from(dst.as_ref())))
                 .collect(),
         }
+    }
+
+    pub(crate) async fn tracked_media_ids(
+        &self,
+    ) -> Result<(HashSet<u64>, HashSet<u64>), Box<dyn Error + Send + Sync>> {
+        tokio::try_join!(
+            self.radarr_client.tracked_ids(),
+            self.sonarr_client.tracked_ids()
+        )
     }
 
     pub async fn search_movies(

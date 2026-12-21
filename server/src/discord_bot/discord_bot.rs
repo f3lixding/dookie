@@ -225,6 +225,7 @@ impl<C: IBundleClient> DiscordHandler<C> {
     ) -> impl std::future::Future<Output = ()> + Send + 'static {
         let recommendations = Arc::clone(&self.recommendations);
         let config = self.guild_config.clone();
+        let media_bundle = self.media_bundle.clone();
         async move {
             recommendations
                 .post_weekly(
@@ -232,6 +233,7 @@ impl<C: IBundleClient> DiscordHandler<C> {
                     config.guild_id,
                     config.recommendation_channel_id,
                     config.recommendation_schedule,
+                    media_bundle,
                 )
                 .await;
         }
@@ -646,11 +648,14 @@ where
                     .await
                     .map_err(CommandError::from),
                 "help" => Ok(EditInteractionResponse::new().content(commands::help(is_admin))),
-                "recommendations" => self
+                "recommendations" => match self
                     .recommendations
-                    .run()
+                    .run(media_bundle, &command, &ctx.http)
                     .await
-                    .map_err(CommandError::RecommendationError),
+                {
+                    Ok(()) => return,
+                    Err(why) => Err(CommandError::RecommendationError(why)),
+                },
                 "version" => Ok(EditInteractionResponse::new()
                     .content(format!("Dookie version {}", env!("CARGO_PKG_VERSION")))),
                 "grant_access" => commands::grant_access::run(&options, media_bundle)
